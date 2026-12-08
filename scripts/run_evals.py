@@ -84,7 +84,7 @@ def build_prompt(case_prompt: str, skill_text: str | None) -> str:
 def build_command(provider: str, binary: str, prompt: str, timeout_seconds: int) -> list[str]:
     if provider == "claude":
         return [binary, "-p", "--permission-mode", "plan", "--output-format", "stream-json", "--verbose",
-                "--strict-mcp-config", "--no-session-persistence", prompt]
+                "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "project,local", prompt]
     if provider == "codex":
         return [binary, "exec", "--sandbox", "read-only", "--ephemeral", "--json", prompt]
     if provider == "agy":
@@ -93,10 +93,20 @@ def build_command(provider: str, binary: str, prompt: str, timeout_seconds: int)
     raise EvalError(f"unsupported provider: {provider}")
 
 
-def run_command(command: list[str], cwd: Path, timeout_seconds: int) -> dict:
+def build_env(provider: str) -> dict | None:
+    """Child environment; Claude skips user CLAUDE.md files, auto-memory and external plugin dirs.
+
+    None inherits the parent environment as is."""
+    if provider == "claude":
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_PLUGIN_DIRS"}
+        return {**env, "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+    return None
+
+
+def run_command(command: list[str], cwd: Path, timeout_seconds: int, env: dict | None = None) -> dict:
     # Own process group and no stdin: a timeout kills the CLI and every child it started.
     process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True, start_new_session=True)
+                               stderr=subprocess.PIPE, text=True, start_new_session=True, env=env)
     try:
         stdout, stderr = process.communicate(timeout=timeout_seconds)
         return {"status": "ok" if process.returncode == 0 else "failed",
@@ -330,7 +340,7 @@ def run_evals(args: argparse.Namespace, root: Path = ROOT) -> dict:
                                     ignore=skill_ignore)
                 start = time.monotonic()
                 run = run_command(build_command(args.provider, binary, prompt, args.timeout_seconds),
-                                  Path(workspace), args.timeout_seconds)
+                                  Path(workspace), args.timeout_seconds, build_env(args.provider))
                 wall = round(time.monotonic() - start, 3)
             answer, status = interpret(args.provider, run)
             metrics = {"wall_seconds": wall, **parse_output(args.provider, run["stdout"])[2]}

@@ -101,7 +101,11 @@ in the skill tree, or a `TMPDIR` inside the repository, stops the run with an
 error. The output directory is claimed with an exclusive `summary.json`
 placeholder, so two runs cannot share it. Claude runs
 with `--output-format stream-json --verbose --strict-mcp-config
---no-session-persistence` and Codex with `--json`. Each result's `metrics` records
+--no-session-persistence --setting-sources project,local` and the environment
+variables `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`,
+with `CLAUDE_CODE_PLUGIN_DIRS` removed from its environment, so user settings,
+global and external plugins and hooks, `~/.claude/CLAUDE.md` and auto-memory stay
+out of both arms. Codex and Antigravity keep the parent environment unchanged. Codex runs with `--json`. Each result's `metrics` records
 `wall_seconds` for every provider and, when the CLI reports them, `turns`,
 `cost_usd`, input, cache write, cache read and output tokens, plus the observed
 `tools` sequence for trajectory review. `summary.json` adds per-variant `totals`,

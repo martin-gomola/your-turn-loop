@@ -200,7 +200,49 @@ class RunEvalsTests(unittest.TestCase):
         claude = run_evals.build_command("claude", "claude", "hi", 5)
         for flag in ("stream-json", "--verbose", "--strict-mcp-config", "--no-session-persistence"):
             self.assertIn(flag, claude)
+        self.assertEqual(claude[claude.index("--setting-sources") + 1], "project,local")
         self.assertIn("--json", run_evals.build_command("codex", "codex", "hi", 5))
+
+    def test_claude_children_get_isolation_env_and_codex_does_not(self):
+        binary = self.fake_cli('echo "mds=${CLAUDE_CODE_DISABLE_CLAUDE_MDS:-unset} '
+                               'memory=${CLAUDE_CODE_DISABLE_AUTO_MEMORY:-unset}"')
+        cleared = {k: v for k, v in os.environ.items()
+                   if k not in ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_AUTO_MEMORY")}
+        for provider, expected in (("claude", "mds=1 memory=1"), ("codex", "mds=unset memory=unset")):
+            with self.subTest(provider=provider), mock.patch.dict(os.environ, cleared, clear=True):
+                out_dir = self.tmp / f"run-{provider}"
+                code, _, err = run_main(["--skill", "delegate-code", "--case", "scoped_codex_delegation",
+                                         "--provider", provider, "--binary", binary, "--ablation",
+                                         "--output-dir", str(out_dir)])
+                self.assertEqual(code, 0, err)
+                for variant in ("with_skill", "without_skill"):
+                    data = json.loads((out_dir / f"scoped_codex_delegation.{variant}.json").read_text())
+                    self.assertIn(expected, data["response"])
+                self.assertNotIn("CLAUDE_CODE_DISABLE_CLAUDE_MDS", os.environ)
+
+    def test_claude_children_drop_plugin_dirs_and_parent_env_is_untouched(self):
+        names = ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_PLUGIN_DIRS")
+        binary = self.fake_cli("echo " + " ".join(f'"{n}=${{{n}+set}}:${{{n}-unset}}"' for n in names))
+        for plugin_dirs in ("parent-plugins", ""):
+            parent = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "0", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0",
+                      "CLAUDE_CODE_PLUGIN_DIRS": plugin_dirs}
+            expected = {
+                "claude": ["CLAUDE_CODE_DISABLE_CLAUDE_MDS=set:1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY=set:1",
+                           "CLAUDE_CODE_PLUGIN_DIRS=:unset"],
+                "codex": ["CLAUDE_CODE_DISABLE_CLAUDE_MDS=set:0", "CLAUDE_CODE_DISABLE_AUTO_MEMORY=set:0",
+                          f"CLAUDE_CODE_PLUGIN_DIRS=set:{plugin_dirs}"],
+            }
+            for provider, lines in expected.items():
+                with self.subTest(provider=provider, plugin_dirs=plugin_dirs), mock.patch.dict(os.environ, parent):
+                    out_dir = self.tmp / f"plugins-{provider}-{len(plugin_dirs)}"
+                    code, _, err = run_main(["--skill", "delegate-code", "--case", "scoped_codex_delegation",
+                                             "--provider", provider, "--binary", binary, "--ablation",
+                                             "--output-dir", str(out_dir)])
+                    self.assertEqual(code, 0, err)
+                    for variant in ("with_skill", "without_skill"):
+                        data = json.loads((out_dir / f"scoped_codex_delegation.{variant}.json").read_text())
+                        self.assertEqual(data["response"].split(), lines)
+                    self.assertEqual({n: os.environ.get(n) for n in names}, parent)
 
     def claude_stream(self, result):
         return "\n".join(json.dumps(e) for e in [
