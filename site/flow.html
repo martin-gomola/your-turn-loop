@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="An animated flow chart of one code change through the Your Turn Loop and through a raw chat, showing where each gate catches a broken caller.">
+<title>How the loop catches a break · Your Turn Loop</title>
+<script>try{document.documentElement.dataset.theme=localStorage.getItem('theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}catch{document.documentElement.dataset.theme='light'}</script>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css?v=5">
+<script type="module" src="theme.mjs?v=1"></script>
+<script type="module" src="flow.mjs?v=2"></script>
+<body>
+<!-- GitHub mark from Primer Octicons; license in third-party/primer-octicons-MIT.txt. -->
+<header>
+  <a class="brand" href="https://martin-gomola.github.io/your-turn/" aria-label="Your Turn">
+    <svg class="brand-icon" viewBox="0 0 64 64" aria-hidden="true"><rect class="brand-icon__tile" x="1" y="1" width="62" height="62" rx="14"/><g class="brand-icon__queue"><circle cx="18" cy="20" r="3.5"/><circle cx="29" cy="20" r="3.5"/></g><path class="brand-icon__route" d="M44 16v17c0 4.418-3.582 8-8 8H20"/><path class="brand-icon__route" d="m27 33-9 8 9 8"/><circle class="brand-icon__active" cx="44" cy="16" r="4.5"/></svg>
+    <span>Your Turn</span>
+  </a>
+  <nav class="site-nav" aria-label="Product parts">
+    <a href="https://martin-gomola.github.io/your-turn/">Inbox</a>
+    <a href="./">Loop</a>
+    <a href="flow.html" aria-current="page">Flow</a>
+    <a href="spec.html">Spec</a>
+  </nav>
+  <a class="repo" href="https://github.com/martin-gomola/your-turn-loop" aria-label="Your Turn Loop on GitHub"><svg class="github-mark" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></svg><span>GitHub</span><span aria-hidden="true">↗</span></a>
+  <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch to dark theme" title="Switch to dark theme"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20.5 15.5A8.5 8.5 0 0 1 8.5 3.5a8.5 8.5 0 1 0 12 12Z"/></svg></button>
+</header>
+<main class="flow-page">
+  <div class="flow-intro">
+    <h1>How the loop catches a break</h1>
+    <p class="lead">Follow one change to <code>load_rows</code> in <code>src/upload.py</code> that breaks an unchanged caller, <code>src/report.py</code>, and see which gate stops it.</p>
+  </div>
+
+  <div class="flow-controls" aria-label="Flow chart controls" role="group">
+    <div class="flow-tabs" role="tablist" aria-label="Flow">
+      <button type="button" role="tab" id="flow-tab-loop" data-flow-mode="loop" aria-selected="true" aria-controls="flow-chart">Your Turn Loop</button>
+      <button type="button" role="tab" id="flow-tab-raw" data-flow-mode="raw" aria-selected="false" aria-controls="flow-chart" tabindex="-1">Raw chat</button>
+    </div>
+    <div class="flow-player">
+      <button type="button" id="flow-prev" aria-label="Previous step">Prev</button>
+      <button type="button" id="flow-play" aria-pressed="false">Play</button>
+      <button type="button" id="flow-next" aria-label="Next step">Next</button>
+    </div>
+  </div>
+
+  <section id="flow-chart" class="hud-panel flow-chart" role="tabpanel" aria-labelledby="flow-tab-loop">
+    <div class="flow-canvas" tabindex="0" role="region" aria-label="Flow chart, scrolls sideways on small screens">
+      <svg id="flow-svg" data-mode="loop" viewBox="0 0 1000 400" role="group" aria-label="Steps of the change. Select a step to inspect it.">
+        <defs>
+          <marker id="flow-arrow" viewBox="0 0 8 8" refX="7.5" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="flow-arrow" d="M0 0 8 4 0 8z"/></marker>
+          <marker id="flow-arrow-on" viewBox="0 0 8 8" refX="7.5" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="flow-arrow flow-arrow--on" d="M0 0 8 4 0 8z"/></marker>
+          <marker id="flow-arrow-catch" viewBox="0 0 8 8" refX="7.5" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="flow-arrow flow-arrow--catch" d="M0 0 8 4 0 8z"/></marker>
+          <marker id="flow-arrow-slip" viewBox="0 0 8 8" refX="7.5" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="flow-arrow flow-arrow--slip" d="M0 0 8 4 0 8z"/></marker>
+        </defs>
+
+        <g class="flow-mode" data-mode="loop">
+          <g aria-hidden="true">
+            <rect class="flow-zone flow-zone--orch" x="8" y="30" width="196" height="360"/>
+            <text class="flow-zone-label" x="20" y="52">Orchestrator</text>
+            <text class="flow-zone-sub" x="20" y="68">plans and briefs</text>
+            <rect class="flow-zone flow-zone--worktree" x="212" y="30" width="376" height="360"/>
+            <text class="flow-zone-label" x="224" y="52">Isolated worktree</text>
+            <text class="flow-zone-sub" x="224" y="68">.delegate-code/&lt;slug&gt;</text>
+            <rect class="flow-zone flow-zone--review" x="596" y="30" width="192" height="360"/>
+            <text class="flow-zone-label" x="608" y="52">Independent reviewer</text>
+            <text class="flow-zone-sub" x="608" y="68">different model</text>
+            <rect class="flow-zone flow-zone--main" x="796" y="30" width="196" height="360"/>
+            <text class="flow-zone-label" x="808" y="52">Main checkout</text>
+            <text class="flow-zone-sub" x="808" y="68">human gate</text>
+
+            <rect class="flow-chip" x="18" y="90" width="176" height="44"/>
+            <text class="flow-chip-text" x="30" y="108">task: change load_rows</text>
+            <text class="flow-chip-text" x="30" y="124">src/upload.py</text>
+            <rect class="flow-chip" x="806" y="90" width="176" height="44"/>
+            <text class="flow-chip-text" x="818" y="108">main stays clean</text>
+            <text class="flow-chip-text" x="818" y="124">until you approve</text>
+
+            <path class="flow-edge" data-edge-to="plan" d="M106 134 V170"/>
+            <path class="flow-edge" data-edge-to="build" d="M194 210 H211 V132 H228"/>
+            <path class="flow-edge" data-edge-to="review" d="M404 132 H692 V170"/>
+            <path class="flow-edge flow-edge--catch" data-edge-to="fix" d="M692 250 V312 H404"/>
+            <path class="flow-edge" data-edge-to="handoff" d="M316 352 V374 H894 V250"/>
+            <path class="flow-edge flow-edge--blocked" d="M780 210 H806"/>
+            <text class="flow-block-x" x="792" y="204" text-anchor="middle">✕</text>
+
+            <text class="flow-gate" data-lit-from="review" x="416" y="124">◆ check before + after</text>
+            <text class="flow-gate flow-gate--catch" data-lit-from="review" x="416" y="304">◆ finding #1 src/report.py</text>
+            <text class="flow-gate" data-lit-from="handoff" x="416" y="368">◆ write-tree fingerprint</text>
+          </g>
+
+          <g class="flow-node" data-step="plan" role="button" tabindex="0" aria-label="Step 1: Plan and Brief, Orchestrator">
+            <rect x="18" y="170" width="176" height="80"/>
+            <text class="flow-node-actor" x="30" y="194">01 · Orchestrator</text>
+            <text class="flow-node-title" x="30" y="216">Plan &amp; Brief</text>
+            <text class="flow-node-skill" x="30" y="236">orchestrate + what-to-ask</text>
+          </g>
+          <g class="flow-node" data-step="build" role="button" tabindex="0" aria-label="Step 2: Isolated Build, worker CLI in its own worktree">
+            <rect x="228" y="92" width="176" height="80"/>
+            <text class="flow-node-actor" x="240" y="116">02 · Worker CLI</text>
+            <text class="flow-node-title" x="240" y="138">Isolated Build</text>
+            <text class="flow-node-skill" x="240" y="158">delegate-code</text>
+          </g>
+          <g class="flow-node" data-step="review" role="button" tabindex="0" aria-label="Step 3: Independent Review, reviewer CLI on a different model">
+            <rect x="604" y="170" width="176" height="80"/>
+            <text class="flow-node-actor" x="616" y="194">03 · Reviewer CLI</text>
+            <text class="flow-node-title" x="616" y="216">Independent Review</text>
+            <text class="flow-node-skill" x="616" y="236">second-opinion</text>
+          </g>
+          <g class="flow-node" data-step="fix" role="button" tabindex="0" aria-label="Step 4: One Focused Fix, worker CLI resumed">
+            <rect x="228" y="272" width="176" height="80"/>
+            <text class="flow-node-actor" x="240" y="296">04 · Worker, resumed</text>
+            <text class="flow-node-title" x="240" y="318">One Focused Fix</text>
+            <text class="flow-node-skill" x="240" y="338">delegate-code resume</text>
+          </g>
+          <g class="flow-node" data-step="handoff" role="button" tabindex="0" aria-label="Step 5: Human Gate and Handoff, you">
+            <rect x="806" y="170" width="176" height="80"/>
+            <text class="flow-node-actor" x="818" y="194">05 · You</text>
+            <text class="flow-node-title" x="818" y="216">Human Gate &amp; Handoff</text>
+            <text class="flow-node-skill" x="818" y="236">your-turn-handoff</text>
+          </g>
+        </g>
+
+        <g class="flow-mode" data-mode="raw" hidden>
+          <g aria-hidden="true">
+            <rect class="flow-zone flow-zone--raw" x="8" y="30" width="984" height="360"/>
+            <text class="flow-zone-label" x="270" y="52">One chat on main</text>
+            <text class="flow-zone-sub" x="270" y="68">no worktree, no second model, no gate</text>
+
+            <rect class="flow-chip" x="30" y="78" width="200" height="44"/>
+            <text class="flow-chip-text" x="42" y="96">task: change load_rows</text>
+            <text class="flow-chip-text" x="42" y="112">src/upload.py</text>
+
+            <path class="flow-edge" data-edge-to="prompt" d="M130 122 V150"/>
+            <path class="flow-edge" data-edge-to="edit" d="M230 190 H270"/>
+            <path class="flow-edge" data-edge-to="self-check" d="M470 190 H510"/>
+            <path class="flow-edge" data-edge-to="prose" d="M710 190 H750"/>
+
+            <text class="flow-slip" data-lit-from="prompt" x="42" y="256">✕ no brief, no check pinned</text>
+            <text class="flow-slip" data-lit-from="edit" x="282" y="256">✕ main dirty at once</text>
+            <text class="flow-slip" data-lit-from="self-check" x="522" y="256">✕ src/report.py never read</text>
+            <text class="flow-slip" data-lit-from="prose" x="762" y="256">✕ unverified prose</text>
+
+            <path class="flow-edge flow-edge--missed" data-lit-from="self-check" d="M610 266 V296"/>
+            <g class="flow-missed" data-lit-from="self-check">
+              <rect x="470" y="296" width="280" height="56"/>
+              <text x="484" y="320">src/report.py calls load_rows</text>
+              <text x="484" y="340">outside the diff, ships broken</text>
+            </g>
+          </g>
+
+          <g class="flow-node" data-step="prompt" role="button" tabindex="0" aria-label="Step 1: Prompt, you and one chat agent">
+            <rect x="30" y="150" width="200" height="80"/>
+            <text class="flow-node-actor" x="42" y="174">01 · You + chat</text>
+            <text class="flow-node-title" x="42" y="196">Prompt</text>
+            <text class="flow-node-skill" x="42" y="216">no brief</text>
+          </g>
+          <g class="flow-node" data-step="edit" role="button" tabindex="0" aria-label="Step 2: Direct edit on main, chat agent">
+            <rect x="270" y="150" width="200" height="80"/>
+            <text class="flow-node-actor" x="282" y="174">02 · Chat agent</text>
+            <text class="flow-node-title" x="282" y="196">Direct edit on main</text>
+            <text class="flow-node-skill" x="282" y="216">src/upload.py</text>
+          </g>
+          <g class="flow-node" data-step="self-check" role="button" tabindex="0" aria-label="Step 3: Self-check, same chat agent">
+            <rect x="510" y="150" width="200" height="80"/>
+            <text class="flow-node-actor" x="522" y="174">03 · Same agent</text>
+            <text class="flow-node-title" x="522" y="196">Self-check</text>
+            <text class="flow-node-skill" x="522" y="216">touched file only</text>
+          </g>
+          <g class="flow-node" data-step="prose" role="button" tabindex="0" aria-label="Step 4: Prose handoff, chat agent">
+            <rect x="750" y="150" width="200" height="80"/>
+            <text class="flow-node-actor" x="762" y="174">04 · Chat agent</text>
+            <text class="flow-node-title" x="762" y="196">Prose handoff</text>
+            <text class="flow-node-skill" x="762" y="216">no Next step</text>
+          </g>
+        </g>
+
+        <path id="flow-trace" class="flow-trace" d="" aria-hidden="true"/>
+        <g id="flow-pulse" class="flow-pulse" aria-hidden="true">
+          <circle class="flow-pulse-halo" r="11" cx="0" cy="0"/>
+          <circle class="flow-pulse-core" r="5" cx="0" cy="0"/>
+        </g>
+      </svg>
+    </div>
+  </section>
+
+  <section id="flow-inspector" class="hud-panel flow-inspector" data-mode="loop" aria-labelledby="flow-step-title" aria-live="polite">
+    <div class="flow-progress" aria-hidden="true"><span id="flow-progress-bar" class="flow-progress-bar"></span></div>
+    <div class="flow-inspector-text">
+      <div class="flow-inspector-head">
+        <span id="flow-badge" class="flow-badge">Orchestrator · your chat</span>
+        <span id="flow-skill" class="flow-skill">orchestrate + what-to-ask</span>
+        <span id="flow-counter" class="flow-counter">Step 1 of 5</span>
+      </div>
+      <h2 id="flow-step-title">01 Plan &amp; Brief</h2>
+      <p id="flow-summary">The orchestrator turns the request into brief.md: the goal, the files the worker may touch, the check to run, and the guardrails it must never cut.</p>
+      <p id="flow-check-label" class="detail-label">Gate check: what it catches</p>
+      <p id="flow-check" class="flow-check">Scope creep and silent shortcuts. Allowed files and a baseline check are pinned before any code changes, so drift shows up later as a fact.</p>
+    </div>
+    <pre id="flow-preview" class="flow-preview" tabindex="0" aria-label="Artifact preview"># brief.md  goal: load_rows returns Rows
+allowed: src/upload.py src/report.py tests/
+check: make test   never cut: tests</pre>
+  </section>
+
+  <p class="flow-keys">Keys: Left and Right arrows step, Space plays or pauses.</p>
+  <p id="flow-file-hint" class="flow-file-hint" hidden>This page uses ES modules, which browsers block over <code>file://</code>. Run <code>python3 -m http.server 8000 -d site</code> and open <code>http://localhost:8000/flow.html</code>.</p>
+  <script>if(location.protocol==='file:')document.getElementById('flow-file-hint').hidden=false</script>
+
+  <footer class="app-footer spec-footer"><a href="./">Install the skills</a><a href="spec.html">Handoff spec</a></footer>
+</main>
+</body></html>
