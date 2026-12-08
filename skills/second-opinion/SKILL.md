@@ -1,7 +1,7 @@
 ---
 name: second-opinion
 metadata:
-  version: "0.9.1"
+  version: "0.9.2"
 description: Asks Claude, Anthropic, Codex, OpenAI, Gemini, Google, or Antigravity through installed local CLIs and saves a repository-local audit artifact. Use for an explicitly requested external-model second opinion, critique, brainstorm, review, or research pass.
 ---
 
@@ -41,8 +41,9 @@ Include:
 3. The minimum local context needed to answer well.
 4. The expected output shape. Ask for concise, evidence-backed findings without adding an arbitrary word or token budget unless the user asks for a bound; preserve full raw output in the artifact.
 5. A requirement to separate evidence, inference, and uncertainty. Ask for conclusions with their evidence, not a written-out chain of reasoning: some providers decline prompts that ask them to reproduce internal reasoning.
-6. The checks you already ran on the target, each with its exact command and result, labeled "reported by the author, not rerun". Ask the advisor to treat these as reported evidence and say if the target suggests a check is missing or would not cover the change.
-7. This completion-authority prefix:
+6. For code or a diff, an instruction to check connected code outside the diff (callers of changed functions, tests, config) whenever a signature, return value or behavior changes, not only the patch itself.
+7. The checks you already ran on the target, each with its exact command and result, labeled "reported by the author, not rerun". Ask the advisor to treat these as reported evidence and say if the target suggests a check is missing or would not cover the change.
+8. This completion-authority prefix:
 
 ```text
 This read-only review is already authorized. Begin immediately; do not present a plan and do not ask for confirmation. Return the completed review in this response. Do not modify files or external systems.
@@ -80,9 +81,9 @@ Every Claude result includes `session_id` in the runner's JSON and artifact. For
 
 ## Interpret the Status and Synthesize
 
-For a review or critique, request a compact Markdown contract: findings with file/source evidence, severity (`Critical`, `Important` or `Minor`), impact and suggested action; uncertainties; and an overall assessment. When the target includes a task brief (such as a `delegate-code` diff), also ask separately whether each done criterion is met, not met, or cannot be verified from the diff. For brainstorming or research, adapt the fields to the deliverable.
+For a review or critique, request a compact Markdown contract: findings with file/source evidence, severity (`Critical`, `Important` or `Minor`), impact and suggested action, numbered sequentially across severities so the caller and user can refer to them by number; uncertainties; a `Not checked:` line naming anything relevant the advisor could not verify; and an overall assessment. When the target includes a task brief (such as a `delegate-code` diff), also ask separately whether each done criterion is met, not met, or cannot be verified from the diff. For brainstorming or research, adapt the fields to the deliverable.
 
-Define severities in the prompt: `Critical` only for data loss, a security hole, or an action taken without user approval, backed by a concrete failure scenario (input or state, and what breaks); a real defect without one is `Important`; wording, duplication and polish are `Minor`.
+Define severities in the prompt: `Critical` only for data loss, a security hole, or an action taken without user approval, backed by a concrete failure scenario (input or state, and what breaks); `Important` is a real defect backed by a concrete defect case (input or state, and what breaks), never a vague worry or style taste; wording, duplication and polish are `Minor`.
 
 Keep the raw response verbatim in the artifact and return a short synthesis to the parent chat:
 

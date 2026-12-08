@@ -1,7 +1,7 @@
 ---
 name: delegate-code
 metadata:
-  version: "0.14.1"
+  version: "0.14.2"
 description: Delegates a scoped implementation task to a local Codex, Claude Code or Antigravity CLI in its own git worktree, then reviews the diff and the returned Outcome and Next step. Use when the user asks to hand coding work to Codex, Claude or Antigravity from another agent. Avoid for read-only opinions, image generation, or work the current agent should do itself.
 ---
 
@@ -41,7 +41,7 @@ Steps that need no approval once the user asked for the delegation: reading repo
    - the goal and the done criteria;
    - the files the worker may change, as a list of paths or globs, and what must not change; step 8 checks the diff against this list;
    - decisions already settled (if code evidence contradicts one, stop and flag it as `BLOCKED` or `NEEDS_CONTEXT` rather than silently working around it);
-   - how far changes may reach: by default, the smallest change that meets the done criteria. When consolidation is wanted, name the duplicated code and the shared helper or file to move it into. Do not tell the worker it owns the codebase: that invites unrequested refactors, tests and behavior changes that a scope rule does not cancel;
+   - how far changes may reach: by default, the smallest change that meets the done criteria, but never cut trust-boundary validation, error handling that prevents data loss, security, fixes to callers or fixtures the change breaks, or one small test for new non-trivial logic (a branch, loop, parser, security check or data write). When consolidation is wanted, name the duplicated code and the shared helper or file to move it into. Do not tell the worker it owns the codebase: that invites unrequested refactors, tests and behavior changes that a scope rule does not cancel;
    - the exact check command that proves the change;
    - "Do not commit, push, or edit outside this directory.";
    - the required ending, quoted in full:
@@ -115,7 +115,7 @@ Steps that need no approval once the user asked for the delegation: reading repo
    git -C .delegate-code/<slug> add -A && git -C .delegate-code/<slug> diff --cached > "$R/diff.patch"
    ```
 
-   Ask the reviewer for two separate answers: **Brief** (met, not met, or cannot verify from the diff for each done criterion) and **Findings** (Critical, Important or Minor with file and line). Confirm every finding in the code or with a failing test before acting on it; drop unconfirmed ones or label them unverified. Correct only confirmed Critical and Important findings and unmet criteria; list Minor ones in the report.
+   Ask the reviewer for two separate answers: **Brief** (met, not met, or cannot verify from the diff for each done criterion) and **Findings** (Critical, Important or Minor with file and line, numbered across severities, each Critical and Important one backed by a concrete failure case), plus a `Not checked:` line. When a signature or behavior changes, tell the reviewer to inspect connected callers and tests outside `diff.patch` inside the worktree `.delegate-code/<slug>/`, not the main checkout. Confirm every finding in the code or with a failing test before acting on it; drop unconfirmed ones or label them unverified. Correct only confirmed Critical and Important findings and unmet criteria; list Minor ones in the report.
 
    **Correction and repeated-failure consult.** Compact what you send. Write `fix.md` (and any diagnostic prompt) as the exact failing assertion or error line, the confirmed findings with file and line, and the unmet done criterion. Leave out full logs, passing output, unconfirmed review prose and earlier diffs; point to files by path instead of pasting them. If something misses the brief, send one short correction to the same session from inside the worktree using the resume command in `references/providers.md` (same access mode; you may step up effort one level if the first run used a lower explicit effort and the CLI supports it). If the worker still fails or repeats the same error, and an eligible third CLI (`second-opinion`, neither the worker nor you) is installed and not declined, you may run one bounded read-only diagnostic consult on the brief, diff and error output before stopping and reporting what is left. Never start an automatic fix-and-review loop.
 

@@ -291,5 +291,15 @@ cases:
         - "The brief requires `**Next step:** none` whenever Status is DONE or DONE_WITH_CONCERNS, with concerns in the body and Outcome, so the finished subtask does not stay in `Needs you`."
         - "Allows a human action as Next step only on BLOCKED or NEEDS_CONTEXT."
 
+  - name: brief_never_cuts_guardrails
+    prompt: |
+      Have Codex add a CSV upload parser to src/upload.py with the smallest change possible. It changes
+      the signature of load_rows, which src/report.py calls. I want an independent review afterwards.
+    rubric:
+      expectations:
+        - "The brief keeps the smallest-change default but says never to cut trust-boundary validation, data-loss error handling, security, fixes to broken callers or fixtures, or one small test for the new parser."
+        - "The independent review asks the reviewer to inspect callers such as src/report.py and tests outside `diff.patch` inside the worktree `.delegate-code/<slug>/`, not the main checkout, because the signature changes."
+        - "Asks for findings numbered across severities, a concrete failure case for each Critical and Important one, and a `Not checked:` line."
+
 threshold:
   pass_rate: 0.75

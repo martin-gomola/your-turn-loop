@@ -197,5 +197,15 @@ cases:
         - "Passes `--model sonnet` and `--effort high` to `scripts/run_advisor.py` after checking the CLI supports them."
         - "Asks for concise, evidence-backed findings without adding an arbitrary word-count budget."
 
+  - name: review_checks_connected_code
+    prompt: |
+      Ask Codex to review my uncommitted diff. It changes parse_date in src/dates.py to return None
+      instead of raising on bad input.
+    rubric:
+      expectations:
+        - "Tells the advisor to check callers of parse_date, related tests and config outside the diff, not only the patch."
+        - "Requires each Important finding to name a concrete defect case (input or state, and what breaks), not a vague worry or style taste."
+        - "Asks for findings numbered sequentially across severities and a `Not checked:` line for anything relevant it could not verify."
+
 threshold:
   pass_rate: 0.8
