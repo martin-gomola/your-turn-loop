@@ -86,7 +86,8 @@ def build_command(provider: str, binary: str, prompt: str, timeout_seconds: int)
         return [binary, "-p", "--permission-mode", "plan", "--output-format", "stream-json", "--verbose",
                 "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "project,local", prompt]
     if provider == "codex":
-        return [binary, "exec", "--sandbox", "read-only", "--ephemeral", "--json", prompt]
+        # Each case runs in a fresh temporary directory outside any Git repository.
+        return [binary, "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--json", prompt]
     if provider == "agy":
         return [binary, "--mode", "plan", "--sandbox", "--print-timeout", f"{timeout_seconds}s",
                 "--output-format", "text", f"-p={prompt}"]

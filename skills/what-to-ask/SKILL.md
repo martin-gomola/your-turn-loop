@@ -1,7 +1,7 @@
 ---
 name: what-to-ask
 metadata:
-  version: "0.5.3"
+  version: "0.5.4"
 description: Builds a concise, ready-to-paste prompt from a rough task, bug report, screenshot, or another agent's result. Use when someone asks what to ask an AI, wants help wording a request, or wants to continue work in another agent. Avoid for direct implementation, general questions, or debugging an existing prompt.
 ---
 
@@ -29,7 +29,7 @@ For general questions, skill authoring, or diagnosis of an existing failing prom
 - Sort each open point before asking. If the project, files, or conversation answer it, use that answer. If a reversible, low-risk default exists, state it in the prompt as an assumption. Ask the user only when the choices would materially change behavior, scope, compatibility, cost, or risk: at most three independent questions at once, each with a recommended answer and a short reason. Ask dependent questions only after their parent is answered. Identify missing data or access that the task actually needs instead of implying the prompt supplies them.
 - Start with a direct action and outcome. Use the user's language unless another language is requested or required by the recipient; preserve exact paths, commands, API names, and other identifiers.
 - Include an observable way to check the result. When you can read the project, take the check command from it (a test file, a `package.json` script, a Makefile target, CI config) instead of guessing; if none fits, say that the recipient must find or add one. For machine-consumed output, preserve the required structure, keys, types, and missing-value rules; label any added policy as an assumption. Add a short example only when it clarifies the expected pattern. Order genuinely dependent steps when their sequence matters.
-- For implementation prompts, ask the next assistant to inspect project conventions, make the smallest complete change, run relevant checks, and report results. For bugs, include observed versus expected behavior and reproduction evidence. For UI work, include the user's task, relevant viewport/input needs, and rendered acceptance checks. When stale screenshots or a different running build could change the work, ask the next assistant to verify the current runtime before editing.
+- For implementation prompts, ask the next assistant to inspect project conventions, make the smallest complete change, run relevant checks, and report results. For bugs, include observed versus expected behavior and reproduction evidence. For UI work, include the user's task, relevant viewport/input needs, and rendered acceptance checks; numbered done criteria and measurable DOM, layout or contrast assertions make both automated checks and text-only diff reviews concrete. When stale screenshots or a different running build could change the work, ask the next assistant to verify the current runtime before editing.
 - For destructive or externally consequential work, include the authorization boundary, explicit approval for the consequential step, an appropriate backup or rollback path, and verification. Keep credentials and private material out of the reusable prompt.
 
 ## Output

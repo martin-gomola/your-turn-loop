@@ -176,11 +176,13 @@ def test_main_retries_protocol_once_and_writes_audit(
     assert payload["session_id"] == "aaaa1111"
     artifact = Path(payload["artifact"])
     content = artifact.read_text(encoding="utf-8")
-    assert "Session: `aaaa1111`" in content
-    assert "Status: `protocol`" in content
-    assert "Status: `ok`" in content
-    assert "Shall I proceed?" in content
+    raw = Path(payload["raw_log"]).read_text(encoding="utf-8")
+    assert Path(payload["raw_log"]) == artifact.with_suffix(".log")
+    assert "Session: `aaaa1111`" in content and "Status: `ok`" in content
     assert "Finding: auth.py needs a timeout." in content
+    # The readable review holds only the final answer; earlier attempts and the prompt live in the raw log.
+    assert "Shall I proceed?" not in content and "Inspect auth.py" not in content
+    assert "Status: `protocol`" in raw and "Shall I proceed?" in raw and "Inspect auth.py" in raw
 
 
 def test_main_retries_headless_permission_once_without_changing_permissions(
@@ -237,10 +239,9 @@ def test_main_retries_headless_permission_once_without_changing_permissions(
     assert payload["attempts"] == 2
     artifact = Path(payload["artifact"])
     content = artifact.read_text(encoding="utf-8")
-    assert "Status: `permission`" in content
-    assert "Status: `ok`" in content
-    assert "auto-denied" in content
-    assert "Finding: use a bounded timeout." in content
+    raw = Path(payload["raw_log"]).read_text(encoding="utf-8")
+    assert "Status: `ok`" in content and "Finding: use a bounded timeout." in content
+    assert "Status: `permission`" in raw and "auto-denied" in raw and "auto-denied" not in content
     assert not (tmp_path / ".gemini").exists()
 
 
@@ -287,7 +288,8 @@ def test_main_stops_after_second_permission_denial(
     assert payload["attempts"] == 2
     artifact = Path(payload["artifact"])
     content = artifact.read_text(encoding="utf-8")
-    assert content.count("Status: `permission`") == 3
+    assert content.count("Status: `permission`") == 1
+    assert Path(payload["raw_log"]).read_text(encoding="utf-8").count("Status: `permission`") == 2
     assert "explicit user authorization" in content
     assert "Do not add a broad allow rule" in content
     assert not (tmp_path / ".gemini").exists()
@@ -442,3 +444,49 @@ def test_main_rejects_malformed_model_name(tmp_path: Path) -> None:
         "sonnet; whoami",
     ]
     assert run_advisor.main(args) == 1
+
+
+def test_code_review_mode_scopes_the_prompt_and_opinion_mode_does_not() -> None:
+    review = run_advisor.with_completion_authority("Review diff.patch", "codex", "code-review")
+    assert review.startswith(run_advisor.COMPLETION_AUTHORITY)
+    assert "Do not run tests, builds" in review and review.endswith("Review diff.patch")
+    assert run_advisor.CODE_REVIEW_FOCUS not in run_advisor.with_completion_authority("Review diff.patch", "codex")
+    gemini = run_advisor.with_completion_authority("Review", "gemini", "code-review")
+    assert "native read-only file tools" in gemini and run_advisor.CODE_REVIEW_FOCUS in gemini
+
+
+def test_main_code_review_mode_sends_focus_and_writes_review_and_raw_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text(".second-opinion/\n", encoding="utf-8")
+    (tmp_path / "task.txt").write_text("Review the parser diff", encoding="utf-8")
+    (tmp_path / "prompt.txt").write_text("Review .delegate-code/p.review/diff.patch.", encoding="utf-8")
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    fake_codex = binary_dir / "codex"
+    fake_codex.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in *"Do not run tests, builds"*) ;; *) exit 4 ;; esac\n'
+        'echo "1. Minor: parser.py:3 rename."\n'
+        'echo "progress noise" >&2\n',
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{binary_dir}{os.pathsep}{os.environ['PATH']}")
+    args = [
+        "--provider", "codex", "--repo-root", str(tmp_path), "--task-file", str(tmp_path / "task.txt"),
+        "--prompt-file", str(tmp_path / "prompt.txt"), "--timeout-seconds", "10", "--mode", "code-review",
+    ]
+
+    assert run_advisor.main(args) == 0
+    first = json.loads(capsys.readouterr().out)
+    review = Path(first["artifact"]).read_text(encoding="utf-8")
+    raw = Path(first["raw_log"]).read_text(encoding="utf-8")
+    assert "1. Minor: parser.py:3 rename." in review and f"Raw log: `{Path(first['raw_log']).name}`" in review
+    assert "progress noise" not in review and "Do not run tests" not in review
+    assert "progress noise" in raw and run_advisor.CODE_REVIEW_FOCUS in raw
+
+    # A leftover raw log alone still claims its name, so the pair never mixes runs.
+    (tmp_path / ".second-opinion" / "x.log").write_text("old", encoding="utf-8")
+    assert run_advisor._unique_artifact(tmp_path / ".second-opinion" / "x.md").name == "x-2.md"

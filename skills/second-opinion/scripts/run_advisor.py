@@ -61,8 +61,20 @@ GEMINI_READ_ONLY = (
 )
 
 
-def with_completion_authority(prompt: str, provider: str = "") -> str:
+# Without a scope an advisor reviewing a diff tends to run the test suite or read the whole repository and time out.
+CODE_REVIEW_FOCUS = (
+    "Review scope: the diff and the code it directly touches. Read connected callers, tests or "
+    "config only where a signature, return value or behavior changes. Do not run tests, builds, "
+    "linters or installs; the caller reports its own check results. Return your findings once "
+    "the diff is covered."
+)
+MODES = ("opinion", "code-review")
+
+
+def with_completion_authority(prompt: str, provider: str = "", mode: str = "opinion") -> str:
     prefix = f"{COMPLETION_AUTHORITY} {GEMINI_READ_ONLY}" if provider == "gemini" else COMPLETION_AUTHORITY
+    if mode == "code-review":
+        prefix = f"{prefix}\n\n{CODE_REVIEW_FOCUS}"
     return f"{prefix}\n\n{prompt.strip()}"
 
 
@@ -245,12 +257,14 @@ def run_once(
     }
 
 
+def raw_log_path(artifact: Path) -> Path:
+    return artifact.with_suffix(".log")
+
+
 def _unique_artifact(candidate: Path) -> Path:
-    if not candidate.exists():
-        return candidate
-    for suffix in range(2, 1_000):
-        alternate = candidate.with_name(f"{candidate.stem}-{suffix}{candidate.suffix}")
-        if not alternate.exists():
+    for suffix in range(1, 1_000):
+        alternate = candidate if suffix == 1 else candidate.with_name(f"{candidate.stem}-{suffix}{candidate.suffix}")
+        if not alternate.exists() and not raw_log_path(alternate).exists():
             return alternate
     raise AdvisorError(f"could not allocate unique artifact path beside {candidate}")
 
@@ -269,8 +283,10 @@ def write_artifact(
     prompt: str,
     command: list[str],
     attempts: list[dict[str, object]],
-) -> Path:
+) -> tuple[Path, Path]:
+    """Write the readable review (.md) and the raw prompt, command and attempt output (.log) beside it."""
     path = _unique_artifact(candidate)
+    log_path = raw_log_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     final = attempts[-1]
     action = {
@@ -289,12 +305,39 @@ def write_artifact(
             "requests to write out internal reasoning; do not retry the same prompt unchanged."
         ),
     }[str(final["status"])]
-    sections = [
-        "# External Advisor Audit",
+    answer = str(final["stdout"]).strip()
+    review = [
+        "# External Advisor Review",
         "",
         "## Original User Task",
         "",
         task,
+        "",
+        "## Execution Summary",
+        "",
+        f"Provider: `{provider}`",
+        f"Status: `{final['status']}`",
+        f"Attempts: `{len(attempts)}`",
+        f"Final exit status: `{final['returncode']}`",
+        *([f"Session: `{final['session_id']}`"] if final.get("session_id") else []),
+        f"Raw log: `{log_path.name}`",
+        "",
+        "## Action Items",
+        "",
+        action,
+        "",
+        "## Advisor Answer",
+        "",
+        "Verbatim output of the final attempt; the caller's synthesis is not part of it.",
+        "",
+        "`````markdown",
+        answer or "(no output)",
+        "`````",
+    ]
+    sections = [
+        "# External Advisor Raw Log",
+        "",
+        f"Review: `{path.name}`",
         "",
         "## Provider and Final Prompt",
         "",
@@ -305,17 +348,6 @@ def write_artifact(
         "## Command Shape",
         "",
         f"`{_display_command(command)}`",
-        "",
-        "## Execution Summary",
-        "",
-        f"Status: `{final['status']}`",
-        f"Attempts: `{len(attempts)}`",
-        f"Final exit status: `{final['returncode']}`",
-        *([f"Session: `{final['session_id']}`"] if final.get("session_id") else []),
-        "",
-        "## Action Items",
-        "",
-        action,
     ]
     for index, attempt in enumerate(attempts, start=1):
         sections.extend(
@@ -339,8 +371,9 @@ def write_artifact(
                 "`````",
             ]
         )
-    path.write_text("\n".join(sections).rstrip() + "\n", encoding="utf-8")
-    return path
+    log_path.write_text("\n".join(sections).rstrip() + "\n", encoding="utf-8")
+    path.write_text("\n".join(review).rstrip() + "\n", encoding="utf-8")
+    return path, log_path
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -354,6 +387,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume", help="continue an earlier claude session by its session_id")
     parser.add_argument("--model", help="optional provider model name or alias")
     parser.add_argument("--effort", choices=EFFORT_LEVELS, help="optional provider reasoning effort level")
+    parser.add_argument(
+        "--mode",
+        choices=MODES,
+        default="opinion",
+        help="code-review scopes the advisor to the diff and the code it touches, with no test runs",
+    )
     return parser.parse_args(argv)
 
 
@@ -378,7 +417,8 @@ def main(argv: list[str] | None = None) -> int:
 
         candidate = artifact_path(repo_root, args.provider, task, datetime.now(UTC))
         require_ignored_artifact(repo_root, candidate)
-        final_prompt = with_completion_authority(requested_prompt, args.provider)
+        require_ignored_artifact(repo_root, raw_log_path(candidate))
+        final_prompt = with_completion_authority(requested_prompt, args.provider, args.mode)
         command = build_command(
             args.provider,
             binary,
@@ -425,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             attempts.append(run_once(command, repo_root, args.timeout_seconds, args.provider))
 
-        path = write_artifact(
+        path, log_path = write_artifact(
             candidate, task, args.provider, final_prompt, command, attempts
         )
         final = attempts[-1]
@@ -435,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
                     "status": final["status"],
                     "provider": args.provider,
                     "artifact": str(path),
+                    "raw_log": str(log_path),
                     "attempts": len(attempts),
                     "exit_status": final["returncode"],
                     "session_id": final["session_id"] or session,

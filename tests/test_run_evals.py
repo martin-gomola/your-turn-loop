@@ -201,7 +201,9 @@ class RunEvalsTests(unittest.TestCase):
         for flag in ("stream-json", "--verbose", "--strict-mcp-config", "--no-session-persistence"):
             self.assertIn(flag, claude)
         self.assertEqual(claude[claude.index("--setting-sources") + 1], "project,local")
-        self.assertIn("--json", run_evals.build_command("codex", "codex", "hi", 5))
+        codex = run_evals.build_command("codex", "codex", "hi", 5)
+        self.assertIn("--json", codex)
+        self.assertIn("--skip-git-repo-check", codex)  # cases run in a temp dir outside any repository
 
     def test_claude_children_get_isolation_env_and_codex_does_not(self):
         binary = self.fake_cli('echo "mds=${CLAUDE_CODE_DISABLE_CLAUDE_MDS:-unset} '

@@ -39,6 +39,17 @@ STATUS_EXIT_CODES = {
 ERROR_EXIT_CODE = 2
 PERMISSION_DENIAL_MARKERS = ('required the "command" permission', "headless mode cannot prompt")
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+# Read-only inspection commands a restricted worker otherwise gets denied; none writes outside the worktree.
+# tail stays out: `tail -f` never exits, so one call would hold the worker until the watchdog.
+READ_ONLY_PROGRAMS = ("ls", "wc", "head", "grep", "rg")
+READ_ONLY_GIT = ("git status", "git diff", "git log", "git show")
+ALLOW_PRESETS = {
+    "read-only": {
+        "claude": tuple(f"Bash({name}:*)" for name in (*READ_ONLY_PROGRAMS, *READ_ONLY_GIT)),
+        "agy": READ_ONLY_PROGRAMS,  # agy rules match a whole program, so git (commit, push) stays out
+        "codex": (),  # workspace-write already runs commands inside the worktree
+    },
+}
 
 
 class RunnerError(RuntimeError):
@@ -70,6 +81,13 @@ def check_allow_tool(entry: str) -> str:
     return entry
 
 
+def allow_list(worker: str, preset: str | None, *groups: list[str]) -> list[str]:
+    """Stored and new --allow-tool entries, then the preset's, validated and deduplicated in order."""
+    entries = [entry for group in groups for entry in group]
+    entries += ALLOW_PRESETS[preset][worker] if preset else ()
+    return list(dict.fromkeys(check_allow_tool(entry) for entry in entries))
+
+
 def inside(path: Path, base: Path) -> Path:
     """Return the resolved path, or fail if it (or a symlink in it) escapes base."""
     resolved = path.resolve()
@@ -99,13 +117,21 @@ def resolve_binary(worker: str, binary: str | None) -> str:
 # ---------------------------------------------------------------- git and files
 
 
-def git(cwd: Path, *args: str, check: bool = True, input: bytes | None = None, text: bool = True):
+def git(
+    cwd: Path,
+    *args: str,
+    check: bool = True,
+    input: bytes | None = None,
+    text: bool = True,
+    env: dict[str, str] | None = None,
+):
     result = subprocess.run(
         ["git", "-C", str(cwd), *args],
         capture_output=True,
         check=False,
         input=input,
         text=text and input is None,
+        env={**os.environ, **env} if env else None,
     )
     if check and result.returncode != 0:
         stderr = result.stderr if isinstance(result.stderr, str) else result.stderr.decode(errors="replace")
@@ -239,7 +265,7 @@ def build_command(
     if max_budget_usd is not None and max_budget_usd <= 0:
         raise RunnerError("--max-budget-usd must be greater than zero")
     if allow_tools and full_access:
-        raise RunnerError("--allow-tool applies only to restricted mode")
+        raise RunnerError("--allow-tool and --allow-preset apply only to restricted mode; full access already allows every command")
     if allow_tools and worker == "codex":
         raise RunnerError("--allow-tool is not supported for codex; workspace-write already allows commands in the worktree")
     if resume_id:
@@ -271,12 +297,14 @@ def build_command(
             access = ["--permission-mode", "acceptEdits"]
             for entry in allow_tools:
                 access += ["--allowedTools", check_allow_tool(entry)]
+        # stream-json (which requires --verbose) shows progress in events.jsonl while the run is going.
         return [
             binary,
             "-p",
             *access,
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             *model_args,
             *(["--effort", effort] if effort else []),
             *(["--max-budget-usd", f"{max_budget_usd:g}"] if max_budget_usd is not None else []),
@@ -381,6 +409,22 @@ def read_text(path: Path) -> str:
         return path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return ""
+
+
+def stdout_name(worker: str) -> str:
+    return "result.json" if worker == "agy" else "events.jsonl"
+
+
+def claude_result_line(events: str) -> str | None:
+    """The final `result` event of a Claude stream, kept as the raw line."""
+    for line in reversed(events.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            return line
+    return None
 
 
 def codex_thread_id(events: str) -> str | None:
@@ -496,8 +540,8 @@ def read_metrics(worker: str, task: Path, wall_seconds: float) -> dict[str, obje
     return metrics
 
 
-def compact_metrics(metrics: dict[str, object], worker: str) -> str:
-    """Single-line JSON summary for the run note: wall time, turns, cost and total tokens."""
+def compact_metrics(metrics: dict[str, object], worker: str) -> dict[str, object]:
+    """Summary for the run note: wall time, turns, cost and total tokens."""
     # Codex input_tokens already include cached_input_tokens; Claude reports cache tokens separately.
     fields = ("input_tokens", "output_tokens") if worker == "codex" else TOKEN_FIELDS
     tokens = [metrics[key] for key in fields if metrics.get(key) is not None]
@@ -507,7 +551,21 @@ def compact_metrics(metrics: dict[str, object], worker: str) -> str:
         "cost_usd": metrics["cost_usd"],
         "tokens": sum(tokens) if tokens else None,
     }
-    return json.dumps(summary, separators=(",", ":"), sort_keys=True, allow_nan=False)
+    return summary
+
+
+def note_json(value: object) -> str:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False)
+
+
+def note_runs(note: dict[str, str]) -> list[dict[str, object]]:
+    """Per-run summaries from the run note; [] for a legacy note or malformed runs."""
+    try:
+        runs = json.loads(note.get("runs") or "[]")
+        note_json(runs)  # json.loads accepts NaN and 1e999; strict output does not
+    except (ValueError, TypeError):
+        return []
+    return runs if isinstance(runs, list) and all(isinstance(run, dict) for run in runs) else []
 
 
 def classify(returncode: int, timed_out: bool, result: dict[str, object], log: str = "") -> str:
@@ -540,11 +598,11 @@ def handoff_fields(message: str) -> dict[str, str | None]:
 
 def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path: Path | None, timeout: int, log_mode: str) -> dict[str, object]:
     worker, task = note["worker"], Path(note["task"])
-    stdout_name = "events.jsonl" if worker == "codex" else "result.json"
+    stdout_path = task_file(task, stdout_name(worker))
     log_path = task_file(task, "worker.log")
     append = log_mode == "ab"
-    # Unlinking first also drops a stale last.md, so an old message cannot pass as this run's answer.
-    for name in ("last.md", stdout_name):
+    # Unlinking first also drops a stale last.md or result.json, so an old message cannot pass as this run's answer.
+    for name in dict.fromkeys(("last.md", "result.json", stdout_path.name)):
         prepare_output(task_file(task, name))
     prepare_output(log_path, append=append)
     log_offset = log_path.stat().st_size if append and log_path.exists() else 0
@@ -561,8 +619,8 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
             command,
             layout.worktree,
             stdin_path,
-            task_file(task, stdout_name),
-            task_file(task, "worker.log"),
+            stdout_path,
+            log_path,
             timeout,
             started,
             log_mode,
@@ -571,6 +629,10 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
         note["status"] = "failed"
         write_note(layout, note)
         raise RunnerError(f"could not start {worker}: {exc}") from exc
+    if worker == "claude":
+        line = claude_result_line(read_text(stdout_path))
+        if line is not None:
+            atomic_write(task, "result.json", line + "\n")
     metrics = read_metrics(worker, task, round(time.monotonic() - started_at, 1))
     result = read_result(worker, task)
     with open(log_path, "rb") as handle:  # only this invocation's stderr, not an earlier run's denial
@@ -580,12 +642,16 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
     if result["session_id"]:
         note["session_id"] = check_token(str(result["session_id"]), "session id from worker output")
     note["status"] = status
-    note["metrics"] = compact_metrics(metrics, worker)  # latest run only
+    summary = compact_metrics(metrics, worker)
+    runs = [*note_runs(note), summary]
+    note["metrics"] = note_json(summary)  # latest run only
+    note["runs"] = note_json(runs)
     write_note(layout, note)
     return {
         "status": status,
         "exit_code": returncode,
         "metrics": metrics,
+        "runs": runs,
         "worker": worker,
         "access": note["access"],
         "slug": layout.slug,
@@ -593,7 +659,7 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
         "worktree": str(layout.worktree),
         "branch": layout.branch,
         "final_message_path": str(final_message_path(worker, task)),
-        "worker_log_path": str(task_file(task, "worker.log")),
+        "worker_log_path": str(log_path),
         **({"denied_actions": result["denied"]} if result["denied"] else {}),
         **handoff_fields(str(result["message"])),
     }
@@ -611,9 +677,10 @@ def cmd_start(args: argparse.Namespace) -> dict[str, object]:
     layout = Layout(repo, args.slug)
     if args.timeout_seconds <= 0:
         raise RunnerError("--timeout-seconds must be greater than zero")
-    allow_tools = [check_allow_tool(entry) for entry in args.allow_tool]
+    allow_tools = allow_list(args.worker, args.allow_preset, args.allow_tool)
     task = check_task_dir(args.task_dir, repo)
-    brief = read_input(args.brief_file, "--brief-file")
+    brief_file = args.brief_file or task / "brief.md"
+    brief = read_input(brief_file, "brief")
     binary = resolve_binary(args.worker, args.binary)
     # Validate every flag before touching the repository.
     command = build_command(
@@ -641,7 +708,7 @@ def cmd_start(args: argparse.Namespace) -> dict[str, object]:
         if layout.branch_exists():
             raise RunnerError(f"branch {layout.branch} already exists")
     brief_path = task_file(task, "brief.md")
-    if args.brief_file.resolve() != brief_path:
+    if brief_file.resolve() != brief_path:
         atomic_write(task, "brief.md", brief)
     if not args.existing_worktree:
         git(repo, "worktree", "add", "-b", layout.branch, str(layout.worktree), "HEAD")
@@ -674,10 +741,12 @@ def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
     if args.timeout_seconds <= 0:
         raise RunnerError("--timeout-seconds must be greater than zero")
     note, task = load_note(layout)
-    session = note.get("session_id")
-    if not session:
-        raise RunnerError(f"run note has no session_id to resume: {layout.note}")
-    check_token(session, "session id in run note")
+    # --fresh starts a new session in the same worktree instead of replaying the old history.
+    session = None if args.fresh else note.get("session_id")
+    if not args.fresh:
+        if not session:
+            raise RunnerError(f"run note has no session_id to resume: {layout.note}")
+        check_token(session, "session id in run note")
     require_registered_worktree(layout)
     if note.get("max_budget_usd") and args.max_budget_usd is None:
         raise RunnerError(
@@ -691,7 +760,9 @@ def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
         stored = json.loads(note.get("allow_tools") or "[]")
     except ValueError as exc:
         raise RunnerError("run note allow_tools is not valid JSON") from exc
-    allow_tools = list(dict.fromkeys([*map(check_allow_tool, stored), *map(check_allow_tool, args.allow_tool)]))
+    if not isinstance(stored, list) or not all(isinstance(entry, str) for entry in stored):
+        raise RunnerError("run note allow_tools is not a list of strings")
+    allow_tools = allow_list(note["worker"], args.allow_preset, stored, args.allow_tool)
     model = args.model or note.get("model") or None
     effort = args.effort or note.get("effort") or None
     command = build_command(
@@ -710,6 +781,8 @@ def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
     note.update(model=model or "", effort=effort or "", allow_tools=json.dumps(allow_tools))
     if args.max_budget_usd is not None:
         note["max_budget_usd"] = f"{args.max_budget_usd:g}"
+    if args.fresh:
+        note["session_id"] = ""  # a fresh run that returns no id must not report the old one
     stdin_path = None if note["worker"] == "agy" else args.fix_file.resolve()
     return execute(layout, note, command, stdin_path, args.timeout_seconds, "ab")
 
@@ -729,32 +802,75 @@ def pid_alive(pid: str) -> bool:
     return True
 
 
-def last_codex_event(events_path: Path) -> dict[str, str] | None:
+def codex_event_summary(event: dict) -> str:
+    item = event.get("item") if isinstance(event.get("item"), dict) else {}
+    changes = item.get("changes") if isinstance(item.get("changes"), list) else []
+    return str(
+        item.get("command")
+        or ", ".join(str(c.get("path")) for c in changes if isinstance(c, dict))
+        or str(item.get("text") or "")[:160]
+        or item.get("type")
+        or ""
+    )
+
+
+def claude_event_summary(event: dict) -> str:
+    """The last tool call (with its file, command or pattern) or text in a Claude stream event."""
+    message = event.get("message") if isinstance(event.get("message"), dict) else {}
+    content = message.get("content") if isinstance(message.get("content"), list) else []
+    for item in reversed(content):
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "tool_use":
+            tool_input = item.get("input") if isinstance(item.get("input"), dict) else {}
+            target = next((tool_input[k] for k in ("file_path", "command", "pattern") if tool_input.get(k)), "")
+            return f"{item.get('name') or 'tool'}: {str(target)[:160]}".rstrip(": ")
+        if item.get("type") == "text" and item.get("text"):
+            return str(item["text"])[:160]
+    return str(event.get("subtype") or "")
+
+
+def stream_progress(worker: str, events_path: Path) -> tuple[int, dict[str, str] | None]:
+    """Steps so far and the latest summarized event of a Codex or Claude stream.
+
+    A step is a Codex `item.completed` event or one Claude assistant message. Only lines that can
+    be such events are parsed, so a long tool_result line neither costs a parse nor hides the
+    event before it.
+    """
+    marker = b'"assistant"' if worker == "claude" else b'"item.'
+    steps, messages, last = 0, set(), None
     try:
-        with open(events_path, "rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            handle.seek(max(0, handle.tell() - 65536))
-            tail = handle.read().decode("utf-8", errors="replace")
+        handle = open(events_path, "rb")
     except FileNotFoundError:
-        return None
-    for line in reversed(tail.splitlines()):
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        item = event.get("item") if isinstance(event.get("item"), dict) else {}
-        changes = item.get("changes") if isinstance(item.get("changes"), list) else []
-        summary = (
-            item.get("command")
-            or ", ".join(str(c.get("path")) for c in changes if isinstance(c, dict))
-            or str(item.get("text") or "")[:160]
-            or item.get("type")
-            or ""
-        )
-        return {"type": str(event.get("type") or ""), "summary": str(summary)}
-    return None
+        return 0, None
+    with handle:
+        for raw in handle:
+            if marker not in raw:
+                continue
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = event.get("type")
+            if worker == "claude" and kind == "assistant":
+                message = event.get("message") if isinstance(event.get("message"), dict) else {}
+                # Claude streams each content block of one message as its own event with the same id.
+                message_id = message.get("id")
+                if not message_id or message_id not in messages:
+                    steps += 1
+                    if message_id:
+                        messages.add(message_id)
+                summary = claude_event_summary(event)
+            elif worker == "codex" and isinstance(kind, str) and kind.startswith("item."):
+                steps += kind == "item.completed"
+                summary = codex_event_summary(event)
+            else:
+                continue
+            if summary:
+                last = {"type": str(kind), "summary": summary}
+    return steps, last
 
 
 def inspect(layout: Layout) -> dict[str, object]:
@@ -793,14 +909,17 @@ def inspect(layout: Layout) -> dict[str, object]:
         metrics = None
     if isinstance(metrics, dict):
         entry["metrics"] = metrics
+    runs = note_runs(note)
+    if runs:
+        entry["runs"] = runs
     has_final = False
     if worker in WORKERS and note.get("task"):
         try:
             task = Path(note["task"]).resolve()
             final = final_message_path(worker, task)
             has_final = final.is_file() and final.stat().st_size > 0
-            if worker == "codex":
-                entry["last_event"] = last_codex_event(task_file(task, "events.jsonl"))
+            if worker in ("codex", "claude"):
+                entry["steps"], entry["last_event"] = stream_progress(worker, task_file(task, "events.jsonl"))
         except (RunnerError, OSError):
             pass
     timeout = int(note["timeout_seconds"]) if note.get("timeout_seconds", "").isdigit() else DEFAULT_TIMEOUT_SECONDS
@@ -837,10 +956,18 @@ def cmd_status(args: argparse.Namespace) -> dict[str, object]:
 
 
 def fingerprint(layout: Layout) -> str:
-    # Verified first, so `git add -A` can never run in (and stage) the main checkout.
+    """Tree hash of the whole worktree, untracked files included, without touching its index."""
+    # Verified first, so `git add -A` can never run in the main checkout.
     require_registered_worktree(layout)
-    git(layout.worktree, "add", "-A")
-    return git(layout.worktree, "write-tree").stdout.strip()
+    index = git(layout.worktree, "rev-parse", "--path-format=absolute", "--git-path", "index").stdout.strip()
+    with tempfile.TemporaryDirectory(prefix="delegate-code-index.") as scratch:
+        # A copy keeps the stat cache, so unchanged files are not rehashed.
+        scratch_index = Path(scratch) / "index"
+        if Path(index).is_file():
+            shutil.copyfile(index, scratch_index)
+        env = {"GIT_INDEX_FILE": str(scratch_index)}
+        git(layout.worktree, "add", "-A", env=env)
+        return git(layout.worktree, "write-tree", env=env).stdout.strip()
 
 
 def tree_patch(layout: Layout, tree: str) -> bytes:
@@ -856,6 +983,13 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
     repo = require_repo_root(args.repo_root)
     layout = Layout(repo, args.slug)
     note, task = load_note(layout)
+    if args.task_dir and args.task_dir.expanduser().resolve() != task:
+        raise RunnerError(f"--task-dir {args.task_dir} is not this delegation's task directory {task}")
+    since = args.since_fingerprint
+    if since and not (
+        FINGERPRINT.fullmatch(since) and git(repo, "cat-file", "-t", since, check=False).stdout.strip() == "tree"
+    ):
+        raise RunnerError("--since-fingerprint must be a fingerprint returned by an earlier bundle")
     brief = read_text(args.brief_file) if args.brief_file else read_text(task_file(task, "brief.md"))
     if not brief.strip():
         raise RunnerError("brief is missing or empty; pass --brief-file")
@@ -868,6 +1002,14 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
     atomic_write(review, "brief.md", brief)
     atomic_write(review, "final.md", str(read_result(note["worker"], task)["message"]))
     atomic_write(review, "diff.patch", diff)
+    delta: dict[str, object] = {}
+    if since:
+        # Only what the correction changed, for a bounded review of the delta.
+        atomic_write(review, "delta.patch", git(layout.worktree, "diff", "--binary", since, tree, text=False).stdout)
+        changed = git(layout.worktree, "diff", "--name-only", since, tree).stdout.splitlines()
+        delta = {"delta_files": [line for line in changed if line]}
+    else:
+        (review / "delta.patch").unlink(missing_ok=True)  # a stale delta must not pass as this bundle's
     dirty = git(repo, "status", "--porcelain").stdout.strip() != ""
     return {
         "status": "ok",
@@ -876,6 +1018,7 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
         "review_dir": str(review),
         "changed_files": tree_files(layout, tree),
         "main_checkout_dirty": dirty,
+        **delta,
     }
 
 
@@ -948,6 +1091,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     def worker_flags(p: argparse.ArgumentParser) -> None:
         p.add_argument("--allow-tool", action="append", default=[], help="restricted-mode Claude --allowedTools entry or agy program")
+        p.add_argument(
+            "--allow-preset",
+            choices=tuple(ALLOW_PRESETS),
+            help="add read-only inspection commands (ls, wc, head, grep, rg; git status/diff/log/show for claude)",
+        )
         p.add_argument("--model")
         p.add_argument("--effort", choices=EFFORT_LEVELS)
         p.add_argument("--max-budget-usd", type=float, help="claude only")
@@ -957,8 +1105,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     start = sub.add_parser("start", help="create the worktree and run the worker")
     common(start)
     start.add_argument("--worker", choices=WORKERS, required=True)
-    start.add_argument("--brief-file", type=Path, required=True)
     start.add_argument("--task-dir", type=Path, required=True)
+    start.add_argument("--brief-file", type=Path, help="default: <task-dir>/brief.md")
     start.add_argument("--full-access", action="store_true")
     start.add_argument(
         "--existing-worktree",
@@ -967,9 +1115,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     worker_flags(start)
 
-    resume = sub.add_parser("resume", help="send one correction to the same session")
+    resume = sub.add_parser("resume", help="send one correction to the same or a fresh session")
     common(resume)
     resume.add_argument("--fix-file", type=Path, required=True)
+    resume.add_argument("--fresh", action="store_true", help="start a new session in the same worktree")
     worker_flags(resume)
 
     status = sub.add_parser("status", help="read-only state of delegations")
@@ -978,6 +1127,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     bundle = sub.add_parser("bundle", help="write the review bundle and fingerprint")
     common(bundle)
     bundle.add_argument("--brief-file", type=Path)
+    bundle.add_argument("--task-dir", type=Path, help="optional; must match the run note's task directory")
+    bundle.add_argument("--since-fingerprint", help="also write delta.patch: changes since this earlier fingerprint")
 
     apply = sub.add_parser("apply", help="apply the reviewed diff to the main checkout")
     common(apply)

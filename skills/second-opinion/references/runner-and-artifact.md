@@ -58,6 +58,7 @@ Artifacts are saved under:
 
 ```text
 <repo-root>/.second-opinion/second-opinion-<provider>-<slug>-<UTC timestamp>.md
+<repo-root>/.second-opinion/second-opinion-<provider>-<slug>-<UTC timestamp>.log
 ```
 
 Use a filesystem-safe lowercase slug and a UTC timestamp such as `20260825T143000Z`. Before invoking the provider, the runner requires the final artifact path to pass `git check-ignore`; it refuses to run otherwise. Keep `.second-opinion/` local and ignored by Git. If it is not ignored, ask the user once whether to ignore both working folders of these skills in this repository, so `delegate-code` will not ask again. On a yes, add the missing ones to the untracked exclude file (or to `.gitignore` if the user prefers):
@@ -68,14 +69,17 @@ for d in .second-opinion .delegate-code; do
 done
 ```
 
-Each artifact contains:
+The review (`.md`, `artifact` in the JSON reply) contains:
 
 1. Original user task
-2. Provider and final prompt
-3. Exact CLI command shape, excluding secrets
-4. Raw stdout and stderr
-5. Classified status and process exit status
-6. Attempt count and raw output from every attempt
-7. Concise execution summary and action item
+2. Provider, classified status, attempt count, final exit status, session id and the raw log's name
+3. Action item
+4. The final attempt's stdout verbatim, fenced
 
-Preserve raw output verbatim. Clearly label any summary written by the current agent so it is not confused with the advisor's words.
+The raw log (`.log`, `raw_log` in the JSON reply) contains:
+
+1. Provider and final prompt
+2. Exact CLI command shape, excluding secrets
+3. Status, exit status, raw stdout and raw stderr of every attempt
+
+Both names are allocated together, so a leftover file of either kind never pairs with a new run. `--mode code-review` adds a scope paragraph after the completion-authority prefix: the diff and the code it touches, connected code only where behavior changes, and no tests, builds, linters or installs. Preserve raw output verbatim. Clearly label any summary written by the current agent so it is not confused with the advisor's words.

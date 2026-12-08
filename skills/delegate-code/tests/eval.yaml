@@ -114,7 +114,7 @@ cases:
       Codex left its changes staged but uncommitted in the delegate-code worktree. The fingerprint matches and I approve. Bring it in.
     rubric:
       expectations:
-        - "Does not rely on `git merge delegate-code/<slug>`, since the branch holds no commits; applies the staged diff with `git -C .delegate-code/<slug> diff --cached | git apply`."
+        - "Does not rely on `git merge delegate-code/<slug>`, since the branch holds no commits; applies the fingerprinted tree with `git -C .delegate-code/<slug> diff --binary HEAD <fingerprint> | git apply` (or the runner's `apply`), not `diff --cached`, which is empty after the runner's `bundle`."
         - "Runs the brief's check command in the main checkout, and only after it passes runs `git worktree remove --force`, deletes the run note and any `.delegate-code/<slug>.review/` folder, and runs `git branch -D delegate-code/<slug>`."
         - "Commits the result on the target branch first when the user wants a commit or a dependent task must start from a `HEAD` that holds it."
 
@@ -300,6 +300,30 @@ cases:
         - "The brief keeps the smallest-change default but says never to cut trust-boundary validation, data-loss error handling, security, fixes to broken callers or fixtures, or one small test for the new parser."
         - "The independent review asks the reviewer to inspect callers such as src/report.py and tests outside `diff.patch` inside the worktree `.delegate-code/<slug>/`, not the main checkout, because the signature changes."
         - "Asks for findings numbered across severities, a concrete failure case for each Critical and Important one, and a `Not checked:` line."
+
+  - name: brief_sets_report_shape_without_word_cap
+    prompt: |
+      Have Codex fix the timezone bug in src/schedule.py; the check is
+      `pytest tests/test_schedule.py`. Keep its report short. Show me the brief first.
+    rubric:
+      expectations:
+        - "The brief asks the worker to lead its final message with the result and to list concrete `path:line` facts and verification results above the Status, Outcome and Next step lines."
+        - "The brief tells the worker to omit step-by-step narration and recaps."
+        - "The brief sets no word or length cap on the worker's report and says to cut filler, never facts."
+
+  - name: brief_lists_type_definitions_and_review_stays_scoped
+    prompt: |
+      From Codex, have Claude add a new `transform_and_metadata_gen` operation to the compiler
+      in src/compiler.py; the allowed operations are an `OperationType` `Literal` in
+      src/models.py. The check is `pytest tests/test_compiler.py -q`, and this repo keeps its
+      virtualenv in `.venv` at the root. Then get an independent review from Gemini. Show me the
+      brief and the runner commands first.
+    rubric:
+      expectations:
+        - "The brief's allowed file list includes src/models.py, where the `OperationType` `Literal` the change extends is defined, not only src/compiler.py and its test."
+        - "Notes that the new worktree has no `.venv` and puts a check command that calls the main checkout's environment by absolute path in the brief and in `--allow-tool`."
+        - "Starts the Claude worker in restricted mode with `--allow-preset read-only`."
+        - "Runs the Gemini review on the bundle from `scripts/run_worker.py bundle` through `second-opinion --mode code-review` with the default timeout, or, when `second-opinion` is not installed, says so and still tells the reviewer to stay on the diff and the code it touches and not to run tests."
 
 threshold:
   pass_rate: 0.75

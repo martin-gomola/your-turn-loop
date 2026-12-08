@@ -57,13 +57,19 @@ if name == "claude":
     if mode == "malformed":
         print("not json")
         sys.exit(0)
+    print(json.dumps({"type": "system", "subtype": "init", "session_id": "sess-1"}))
+    print(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Edit", "input": {"file_path": "feature.txt"}}]}}))
+    print(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}))
     if os.environ.get("FAKE_USAGE") == "huge":
         # 1e309 parses as float inf; json.dumps cannot write it, so splice it in raw.
-        print(json.dumps({"result": message, "session_id": "sess-1", "subtype": "success", "num_turns": 2.5,
-                          "total_cost_usd": "HUGE", "usage": {"input_tokens": "HUGE", "output_tokens": 5}})
+        print(json.dumps({"type": "result", "result": message, "session_id": "sess-1", "subtype": "success",
+                          "num_turns": 2.5, "total_cost_usd": "HUGE",
+                          "usage": {"input_tokens": "HUGE", "output_tokens": 5}})
               .replace('"HUGE"', "1e309"))
         sys.exit(0)
     print(json.dumps({
+        "type": "result",
         "result": message,
         "session_id": "sess-1",
         "is_error": mode == "budget",
@@ -169,11 +175,12 @@ def test_claude_commands_restricted_full_budget_and_resume(tmp_path: Path) -> No
     assert restricted == [
         "/bin/claude", "-p", "--permission-mode", "acceptEdits",
         "--allowedTools", "Bash(npm test)", "--allowedTools", "Bash(npm run lint)",
-        "--output-format", "json", "--model", "opus", "--effort", "medium", "--max-budget-usd", "2",
+        "--output-format", "stream-json", "--verbose", "--model", "opus", "--effort", "medium", "--max-budget-usd", "2",
     ]
     full = rw.build_command("claude", "/bin/claude", full_access=True, task=tmp_path, resume_id="sess-1")
     assert full == [
-        "/bin/claude", "-p", "--permission-mode", "bypassPermissions", "--output-format", "json", "--resume", "sess-1",
+        "/bin/claude", "-p", "--permission-mode", "bypassPermissions", "--output-format", "stream-json", "--verbose",
+        "--resume", "sess-1",
     ]
     with pytest.raises(rw.RunnerError, match="restricted mode"):
         rw.build_command("claude", "/bin/claude", full_access=True, task=tmp_path, allow_tools=["Bash(ls)"])
@@ -651,3 +658,234 @@ def test_existing_worktree_must_be_registered_on_its_branch(env, capsys) -> None
     code, out = start(env, capsys, "codex", "wrong", "--existing-worktree")
     assert code == rw.ERROR_EXIT_CODE and "not on delegate-code/wrong" in out["error"]
     assert not (repo / ".delegate-code" / "wrong.run").exists()
+
+
+# ---------------------------------------------------------------- resume --fresh and per-run history
+
+
+def resume(env: dict[str, Path], capsys, slug: str, worker: str, *extra: str) -> tuple[int, dict]:
+    return call(capsys, "resume", "--slug", slug, "--fix-file", str(env["task"] / "fix.md"),
+                "--repo-root", str(env["repo"]), "--binary", str(env["bin"] / worker), *extra)
+
+
+def last_argv(env: dict[str, Path]) -> list[str]:
+    return json.loads((env["root"] / "argv.log").read_text().splitlines()[-1])
+
+
+@pytest.mark.parametrize(
+    ("worker", "start_extra", "resume_extra", "session"),
+    [
+        ("codex", ("--model", "gpt-5", "--effort", "high"), (), "thread-1"),  # stored effort reused
+        ("claude", ("--allow-tool", "Bash(npm test)", "--max-budget-usd", "2"),
+         ("--allow-tool", "Bash(ls)", "--max-budget-usd", "0.5"), "sess-1"),
+        ("agy", ("--allow-tool", "npm"), ("--allow-tool", "pytest"), "conv-1"),
+    ],
+)
+def test_resume_fresh_starts_new_session_without_session_id(env, capsys, worker, start_extra, resume_extra, session) -> None:
+    repo = env["repo"]
+    assert start(env, capsys, worker, "feat", *start_extra)[0] == 0
+    layout = rw.Layout(repo, "feat")
+    note = rw.read_note(layout)
+    note.update(session_id="", pid="")
+    rw.write_note(layout, note)
+    code, out = resume(env, capsys, "feat", worker, *resume_extra)
+    assert code == rw.ERROR_EXIT_CODE and "no session_id" in out["error"]
+    if worker == "claude":  # the explicit budget rule still applies to a fresh correction
+        code, out = resume(env, capsys, "feat", worker, "--fresh")
+        assert code == rw.ERROR_EXIT_CODE and "remaining budget" in out["error"]
+    code, out = resume(env, capsys, "feat", worker, "--fresh", *resume_extra)
+    assert code == 0 and out["status"] == "ok", out
+    argv = last_argv(env)
+    assert "resume" not in argv and "--resume" not in argv and "--conversation" not in argv
+    if worker == "codex":
+        assert argv[1:4] == ["exec", "--sandbox", "workspace-write"]
+        assert "gpt-5" in argv and 'model_reasoning_effort="high"' in argv
+    elif worker == "claude":
+        assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
+        assert [argv[i + 1] for i, a in enumerate(argv) if a == "--allowedTools"] == ["Bash(npm test)", "Bash(ls)"]
+        assert argv[argv.index("--max-budget-usd") + 1] == "0.5"
+    else:
+        assert "--sandbox" in argv and '{"permissions":{"allow":["command(npm)","command(pytest)"]}}' in argv
+    assert out["session_id"] == session and rw.read_note(layout)["session_id"] == session
+
+
+def test_runs_accumulate_across_start_resume_and_fresh(env, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("FAKE_USAGE", "1")
+    code, out = start(env, capsys, "claude")
+    assert code == 0 and len(out["runs"]) == 1 and out["runs"][0]["tokens"] == 5212
+    assert resume(env, capsys, "feat", "claude")[0] == 0
+    monkeypatch.delenv("FAKE_USAGE")  # the fresh run reports no usage, so its summary differs
+    code, out = resume(env, capsys, "feat", "claude", "--fresh")
+    assert code == 0 and out["metrics"]["turns"] is None
+    runs = out["runs"]
+    assert len(runs) == 3 and all(set(r) == {"wall_seconds", "turns", "cost_usd", "tokens"} for r in runs)
+    assert [r["tokens"] for r in runs] == [5212, 5212, None]
+    note = rw.read_note(rw.Layout(env["repo"], "feat"))
+    assert json.loads(note["runs"]) == runs and json.loads(note["metrics"]) == runs[-1]
+    code, status = call(capsys, "status", "--slug", "feat", "--repo-root", str(env["repo"]))
+    entry = status["delegations"][0]
+    assert entry["runs"] == runs and entry["metrics"] == runs[-1]
+
+
+def test_failed_fresh_resume_drops_previous_session_id(env, capsys, monkeypatch) -> None:
+    assert start(env, capsys, "claude")[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    assert rw.read_note(layout)["session_id"] == "sess-1"
+    monkeypatch.setenv("FAKE_MODE", "malformed")  # fails without returning a session id
+    code, out = resume(env, capsys, "feat", "claude", "--fresh")
+    assert out["status"] == "failed" and out["session_id"] is None
+    assert rw.read_note(layout)["session_id"] == ""
+
+
+@pytest.mark.parametrize(
+    "runs", [None, "not json", '{"a":1}', "[1,2]", "[]", '[{"tokens":NaN}]', '[{"cost_usd":1e999}]'],
+)
+def test_status_and_resume_tolerate_legacy_or_malformed_runs(env, capsys, runs) -> None:
+    repo = env["repo"]
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(repo, "feat")
+    note = rw.read_note(layout)
+    note.pop("runs")
+    if runs is not None:
+        note["runs"] = runs
+    rw.write_note(layout, note)
+    code, status = call(capsys, "status", "--slug", "feat", "--repo-root", str(repo))
+    entry = status["delegations"][0]
+    assert code == 0 and "runs" not in entry and "metrics" in entry
+    code, out = resume(env, capsys, "feat", "codex")
+    assert code == 0 and len(out["runs"]) == 1
+
+
+# ---------------------------------------------------------------- index, presets, streaming and delta bundles
+
+
+def test_bundle_and_apply_never_stage_the_worktree_index(env, capsys) -> None:
+    repo = env["repo"]
+    assert start(env, capsys)[0] == 0
+    worktree = repo / ".delegate-code" / "feat"
+    code, bundle = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == 0 and bundle["changed_files"] == ["feature.txt"]
+    assert run_git(worktree, "diff", "--cached", "--name-only") == ""
+    assert run_git(worktree, "status", "--short") == "?? feature.txt\n"
+    code, out = call(capsys, "apply", "--slug", "feat", "--expected-fingerprint", bundle["fingerprint"],
+                     "--confirm", "--repo-root", str(repo))
+    assert code == 0 and out["fingerprint"] == bundle["fingerprint"]
+    assert run_git(worktree, "diff", "--cached", "--name-only") == ""
+
+
+def test_fingerprint_matches_full_staging_and_keeps_staged_changes(env, capsys) -> None:
+    repo = env["repo"]
+    assert start(env, capsys)[0] == 0
+    worktree = repo / ".delegate-code" / "feat"
+    (worktree / "README.md").write_text("staged\n")
+    run_git(worktree, "add", "README.md")
+    (worktree / "README.md").write_text("staged then edited\n")
+    tree = rw.fingerprint(rw.Layout(repo, "feat"))
+    assert run_git(worktree, "diff", "--cached", "--name-only") == "README.md\n"
+    run_git(worktree, "add", "-A")
+    assert tree == run_git(worktree, "write-tree").strip()
+
+
+@pytest.mark.parametrize(
+    ("worker", "expected"),
+    [
+        ("claude", [f"Bash({name}:*)" for name in (*rw.READ_ONLY_PROGRAMS, *rw.READ_ONLY_GIT)]),
+        ("agy", list(rw.READ_ONLY_PROGRAMS)),
+        ("codex", []),
+    ],
+)
+def test_read_only_preset_expands_per_worker_and_persists(env, capsys, worker, expected) -> None:
+    extra = ("--allow-tool", "Bash(make test)") if worker == "claude" else ()
+    code, out = start(env, capsys, worker, "feat", "--allow-preset", "read-only", *extra)
+    assert code == 0, out
+    stored = json.loads(rw.read_note(rw.Layout(env["repo"], "feat"))["allow_tools"])
+    assert stored == [*([extra[1]] if extra else []), *expected]
+    assert resume(env, capsys, "feat", worker, "--allow-preset", "read-only")[0] == 0
+    assert json.loads(rw.read_note(rw.Layout(env["repo"], "feat"))["allow_tools"]) == stored
+    if worker == "claude":
+        argv = last_argv(env)
+        assert [argv[i + 1] for i, a in enumerate(argv) if a == "--allowedTools"] == stored
+    assert "git" not in rw.ALLOW_PRESETS["read-only"]["agy"]
+
+
+def test_start_reads_brief_from_task_dir_by_default(env, capsys) -> None:
+    code, out = call(capsys, "start", "--slug", "feat", "--worker", "codex", "--task-dir", str(env["task"]),
+                     "--repo-root", str(env["repo"]), "--binary", str(env["bin"] / "codex"))
+    assert code == 0 and out["status"] == "ok"
+    (env["task"] / "brief.md").write_text("  \n")
+    code, out = call(capsys, "start", "--slug", "other", "--worker", "codex", "--task-dir", str(env["task"]),
+                     "--repo-root", str(env["repo"]), "--binary", str(env["bin"] / "codex"))
+    assert code == rw.ERROR_EXIT_CODE and "brief is empty" in out["error"]
+
+
+def test_claude_stream_writes_result_json_and_status_shows_last_tool(env, capsys) -> None:
+    code, out = start(env, capsys, "claude")
+    assert code == 0 and out["session_id"] == "sess-1" and out["worker_status"] == "DONE"
+    result = json.loads((env["task"] / "result.json").read_text())
+    assert result["type"] == "result" and result["session_id"] == "sess-1"
+    assert len((env["task"] / "events.jsonl").read_text().splitlines()) == 4
+    code, status = call(capsys, "status", "--slug", "feat", "--repo-root", str(env["repo"]))
+    entry = status["delegations"][0]
+    assert entry["state"] == "finished" and entry["steps"] == 1
+    assert entry["last_event"] == {"type": "assistant", "summary": "Edit: feature.txt"}
+
+
+def test_stream_progress_counts_messages_and_survives_long_tool_results(tmp_path: Path) -> None:
+    def assistant(message_id: str, block: dict) -> str:
+        return json.dumps({"type": "assistant", "message": {"id": message_id, "content": [block]}})
+
+    events = tmp_path / "events.jsonl"
+    events.write_text("\n".join([
+        assistant("m1", {"type": "text", "text": "Reading the parser."}),
+        assistant("m1", {"type": "tool_use", "name": "Read", "input": {"file_path": "src/parse.py"}}),
+        assistant("m2", {"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q"}}),
+        json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "x" * 200_000}]}}),
+        "not json",
+    ]) + "\n")
+    assert rw.stream_progress("claude", events) == (2, {"type": "assistant", "summary": "Bash: pytest -q"})
+    assert rw.stream_progress("claude", tmp_path / "missing.jsonl") == (0, None)
+    codex = tmp_path / "codex.jsonl"
+    codex.write_text("\n".join(json.dumps(e) for e in [
+        {"type": "thread.started", "thread_id": "t"},
+        {"type": "item.started", "item": {"type": "command_execution", "command": "make test"}},
+        {"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": "a.py"}]}},
+        {"type": "turn.completed", "usage": {}},
+    ]) + "\n")
+    assert rw.stream_progress("codex", codex) == (1, {"type": "item.completed", "summary": "a.py"})
+
+
+def test_allow_preset_with_full_access_names_both_flags(env, capsys) -> None:
+    code, out = start(env, capsys, "claude", "feat", "--allow-preset", "read-only", "--full-access")
+    assert code == rw.ERROR_EXIT_CODE and "--allow-preset apply only to restricted mode" in out["error"]
+    assert "tail" not in rw.READ_ONLY_PROGRAMS
+
+
+def test_claude_stream_without_result_event_is_failed_and_drops_stale_result(env, capsys, monkeypatch) -> None:
+    (env["task"] / "result.json").write_text(json.dumps({"type": "result", "result": "old answer"}))
+    monkeypatch.setenv("FAKE_MODE", "malformed")
+    code, out = start(env, capsys, "claude")
+    assert out["status"] == "failed" and out["worker_status"] is None
+    assert not (env["task"] / "result.json").exists()
+
+
+def test_bundle_task_dir_must_match_and_since_fingerprint_writes_delta(env, capsys, tmp_path: Path) -> None:
+    repo = env["repo"]
+    assert start(env, capsys)[0] == 0
+    code, first = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo), "--task-dir", str(env["task"]))
+    assert code == 0 and "delta_files" not in first
+    code, out = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo), "--task-dir", str(tmp_path))
+    assert code == rw.ERROR_EXIT_CODE and "task directory" in out["error"]
+    worktree = repo / ".delegate-code" / "feat"
+    (worktree / "fix.txt").write_text("correction\n")
+    code, second = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo),
+                        "--since-fingerprint", first["fingerprint"])
+    assert code == 0 and second["delta_files"] == ["fix.txt"]
+    assert second["changed_files"] == ["feature.txt", "fix.txt"]
+    review = repo / ".delegate-code" / "feat.review"
+    delta = (review / "delta.patch").read_text()
+    assert "+correction" in delta and "feature.txt" not in delta
+    for bad in ("0" * 40, "not-a-hash", run_git(repo, "rev-parse", "HEAD").strip()):
+        code, out = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo), "--since-fingerprint", bad)
+        assert code == rw.ERROR_EXIT_CODE and "--since-fingerprint" in out["error"]
+    assert call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))[0] == 0
+    assert not (review / "delta.patch").exists()
