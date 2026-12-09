@@ -22,10 +22,10 @@ class OrchestrateReportTest(unittest.TestCase):
         self.assertIn(REPORT_SENTENCE, SKILL)
 
     def test_versions(self):
-        self.assertEqual(re.search(r'version: "([^"]+)"', SKILL).group(1), "0.4.4")
+        self.assertEqual(re.search(r'version: "([^"]+)"', SKILL).group(1), "0.5.0")
         catalog = json.loads((ROOT / "site/catalog.json").read_text())
         entry = next(s for s in catalog["skills"] if s["id"] == "orchestrate")
-        self.assertEqual(entry["version"], "0.4.4")
+        self.assertEqual(entry["version"], "0.5.0")
 
     def test_eval_case(self):
         evals = (ROOT / "skills/orchestrate/tests/eval.yaml").read_text()

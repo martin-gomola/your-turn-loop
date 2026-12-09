@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import math
 import os
@@ -60,13 +62,23 @@ class RunnerError(RuntimeError):
 
 
 def check_slug(slug: str) -> str:
-    # A slug ending in .run or .review would collide with another slug's run note or review folder.
-    if not SLUG.fullmatch(slug) or ".." in slug or slug.endswith((".run", ".review")):
+    # A slug ending in .run, .review or .lock would collide with another slug's note, review folder or lock.
+    if not SLUG.fullmatch(slug) or ".." in slug or slug.endswith((".run", ".review", ".lock")):
         raise RunnerError(
             f"invalid --slug {slug!r}: use letters, digits, '.', '_' or '-' (max 64, no '..', "
-            "not ending in .run or .review)"
+            "not ending in .run, .review or .lock)"
         )
     return slug
+
+
+def whole(value: str) -> bool:
+    """ASCII digits only: str.isdigit() also accepts '²', which int() rejects."""
+    return value.isascii() and value.isdigit()
+
+
+def one_line(value: str) -> bool:
+    """No line break of any kind str.splitlines() (and so read_note) would split on, trailing included."""
+    return len(f"{value}x".splitlines()) == 1
 
 
 def check_token(value: str, label: str) -> str:
@@ -79,6 +91,12 @@ def check_allow_tool(entry: str) -> str:
     if not entry or len(entry) > 256 or entry.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in entry):
         raise RunnerError(f"invalid --allow-tool entry {entry!r}")
     return entry
+
+
+def check_check_cmd(command: str) -> str:
+    if not command.strip() or not one_line(command) or any(ord(c) < 32 or ord(c) == 127 for c in command):
+        raise RunnerError(f"invalid --check-cmd {command!r}: use one non-empty line without control characters")
+    return command.strip()
 
 
 def allow_list(worker: str, preset: str | None, *groups: list[str]) -> list[str]:
@@ -178,7 +196,7 @@ def require_registered_worktree(layout: Layout) -> None:
 
 def prepare_output(path: Path, append: bool = False) -> None:
     """Never write through a pre-existing hard link or special file in $TASK."""
-    if append and path.exists():
+    if append and os.path.lexists(path):
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
             raise RunnerError(f"refusing to append to a linked or special file: {path}")
@@ -203,7 +221,13 @@ def atomic_write(directory: Path, name: str, data: str | bytes) -> Path:
 
 
 def task_file(task: Path, name: str) -> Path:
-    return inside(task / name, task)
+    """$TASK/name without following a final-component symlink, so writers unlink the link, not its target."""
+    path = task.resolve() / name
+    if path.parent.resolve() != task.resolve():
+        raise RunnerError(f"path escapes {task}: {name}")
+    if path.is_symlink():
+        inside(path, task)  # a link out of $TASK is refused; one inside is unlinked before any write
+    return path
 
 
 def check_task_dir(task: Path, repo_root: Path) -> Path:
@@ -218,10 +242,21 @@ def check_task_dir(task: Path, repo_root: Path) -> Path:
 def write_note(layout: Layout, note: dict[str, str]) -> None:
     lines = []
     for key, value in note.items():
-        if "\n" in value or "\r" in value:
-            raise RunnerError(f"run note value for {key} contains a newline")
+        if not one_line(value):
+            raise RunnerError(f"run note value for {key} contains a line break")
         lines.append(f"{key}={value}")
     atomic_write(layout.base, layout.note.name, "\n".join(lines) + "\n")
+
+
+@contextlib.contextmanager
+def delegation_lock(layout: Layout):
+    """Serialize read-check-reserve steps on one delegation's run note across processes."""
+    fd = os.open(layout.base / f"{layout.slug}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing releases the lock
 
 
 def read_note(layout: Layout) -> dict[str, str] | None:
@@ -367,15 +402,19 @@ def run_watched(
     cwd: Path,
     stdin_path: Path | None,
     stdout_path: Path,
-    stderr_path: Path,
+    stderr_path: Path | None,
     timeout_seconds: int,
     on_start=None,
     log_mode: str = "wb",
 ) -> tuple[int, bool]:
-    """Run with output in files (visible while running); return (exit code, timed_out)."""
+    """Run with output in files (visible while running); return (exit code, timed_out).
+
+    Without stderr_path, stderr goes to the stdout file.
+    """
     stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
     try:
-        with open(stdout_path, "wb") as out, open(stderr_path, log_mode) as err:
+        err_file = open(stderr_path, log_mode) if stderr_path else contextlib.nullcontext(subprocess.STDOUT)
+        with err_file as err, open(stdout_path, "wb") as out:
             process = subprocess.Popen(
                 command,
                 cwd=cwd,
@@ -606,7 +645,8 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
         prepare_output(task_file(task, name))
     prepare_output(log_path, append=append)
     log_offset = log_path.stat().st_size if append and log_path.exists() else 0
-    note.update(started=now_utc(), pid="", status="starting", timeout_seconds=str(timeout))
+    # The runner's own pid until the worker's replaces it, so check, resume and cleanup never see an idle gap.
+    note.update(started=now_utc(), pid=str(os.getpid()), status="starting", timeout_seconds=str(timeout))
     write_note(layout, note)
 
     def started(pid: int) -> None:
@@ -626,7 +666,7 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
             log_mode,
         )
     except OSError as exc:
-        note["status"] = "failed"
+        note.update(pid="", status="failed")
         write_note(layout, note)
         raise RunnerError(f"could not start {worker}: {exc}") from exc
     if worker == "claude":
@@ -646,6 +686,7 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
     runs = [*note_runs(note), summary]
     note["metrics"] = note_json(summary)  # latest run only
     note["runs"] = note_json(runs)
+    note.pop("last_check", None)  # a stale result must not pass as this run's; `check` records a new one
     write_note(layout, note)
     return {
         "status": status,
@@ -665,6 +706,53 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
     }
 
 
+def require_idle(layout: Layout, note: dict[str, str]) -> None:
+    if pid_alive(note.get("pid", "")):
+        raise RunnerError(f"a worker or check for {layout.slug} is still running (pid {note['pid']})")
+
+
+def cmd_check(args: argparse.Namespace) -> dict[str, object]:
+    """Run the finished-work check once in the worktree, only when the caller asks after reviewing the diff.
+
+    The worker may have edited the check's own files, so this never runs on its own after start or resume.
+    """
+    repo = require_repo_root(args.repo_root)
+    layout = Layout(repo, args.slug)
+    if args.timeout_seconds <= 0:
+        raise RunnerError("--timeout-seconds must be greater than zero")
+    note, task = load_note(layout)
+    raw = args.check_cmd if args.check_cmd is not None else note.get("check_cmd")
+    if not raw:
+        raise RunnerError("no check command: pass --check-cmd, or record one with start --check-cmd")
+    command = check_check_cmd(raw)  # also guards a hand-edited run note
+    require_registered_worktree(layout)
+    log_path = task_file(task, "check.log")
+    with delegation_lock(layout):
+        note, _ = load_note(layout)
+        require_idle(layout, note)
+        prev_status = note.get("status", "")
+        note.update(pid=str(os.getpid()), status="checking")
+        write_note(layout, note)
+
+    check = None
+    try:
+        prepare_output(log_path)
+        exit_code, timed_out = run_watched(
+            ["/bin/sh", "-c", command], layout.worktree, None, log_path, None, args.timeout_seconds
+        )
+        check = {"passed": exit_code == 0 and not timed_out, "exit_code": exit_code, "timed_out": timed_out}
+    finally:
+        with delegation_lock(layout):
+            note.update(pid="", status=prev_status)
+            if check:
+                note["last_check"] = note_json(check)
+            else:
+                note.pop("last_check", None)
+            write_note(layout, note)
+    status = "ok" if check["passed"] else "timeout" if check["timed_out"] else "failed"
+    return {"status": status, "slug": layout.slug, "check": {"command": command, **check, "log_path": str(log_path)}}
+
+
 def read_input(path: Path, label: str) -> str:
     text = path.read_text(encoding="utf-8")
     if not text.strip():
@@ -678,9 +766,14 @@ def cmd_start(args: argparse.Namespace) -> dict[str, object]:
     if args.timeout_seconds <= 0:
         raise RunnerError("--timeout-seconds must be greater than zero")
     allow_tools = allow_list(args.worker, args.allow_preset, args.allow_tool)
+    check_cmd = check_check_cmd(args.check_cmd) if args.check_cmd is not None else ""
     task = check_task_dir(args.task_dir, repo)
     brief_file = args.brief_file or task / "brief.md"
     brief = read_input(brief_file, "brief")
+    # Only the worker sees the limit; brief.md and the review bundle keep the clean brief.
+    runtime_brief = brief.rstrip("\n") + (
+        f"\n\nTime limit: {args.timeout_seconds}s (the runner stops the process when this limit expires).\n"
+    )
     binary = resolve_binary(args.worker, args.binary)
     # Validate every flag before touching the repository.
     command = build_command(
@@ -689,7 +782,7 @@ def cmd_start(args: argparse.Namespace) -> dict[str, object]:
         full_access=args.full_access,
         task=task,
         timeout_seconds=args.timeout_seconds,
-        prompt=brief,
+        prompt=runtime_brief,
         allow_tools=allow_tools,
         model=args.model,
         effort=args.effort,
@@ -721,8 +814,10 @@ def cmd_start(args: argparse.Namespace) -> dict[str, object]:
         "effort": args.effort or "",
         "allow_tools": json.dumps(allow_tools),
         "max_budget_usd": "" if args.max_budget_usd is None else f"{args.max_budget_usd:g}",
+        "check_cmd": check_cmd,
+        "resumes": "0",
     }
-    stdin_path = None if args.worker == "agy" else brief_path
+    stdin_path = None if args.worker == "agy" else atomic_write(task, "runtime-brief.md", runtime_brief)
     return execute(layout, note, command, stdin_path, args.timeout_seconds, "wb")
 
 
@@ -735,12 +830,24 @@ def load_note(layout: Layout) -> tuple[dict[str, str], Path]:
     return note, check_task_dir(Path(note["task"]), layout.repo)
 
 
+def require_no_resume(note: dict[str, str]) -> None:
+    resumes = note.get("resumes") or "0"  # a legacy note has no count yet
+    if not whole(resumes):
+        raise RunnerError(f"run note resumes is not a whole number: {resumes!r}")
+    if int(resumes) >= 1:
+        raise RunnerError(
+            "at most one correction resume is allowed per delegation, and it was already sent; "
+            "stop and report what is left to the user"
+        )
+
+
 def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
     repo = require_repo_root(args.repo_root)
     layout = Layout(repo, args.slug)
     if args.timeout_seconds <= 0:
         raise RunnerError("--timeout-seconds must be greater than zero")
     note, task = load_note(layout)
+    require_no_resume(note)
     # --fresh starts a new session in the same worktree instead of replaying the old history.
     session = None if args.fresh else note.get("session_id")
     if not args.fresh:
@@ -753,8 +860,7 @@ def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
             f"this task was started with --max-budget-usd {note['max_budget_usd']}; "
             "pass --max-budget-usd with the remaining budget for the correction"
         )
-    if pid_alive(note.get("pid", "")):
-        raise RunnerError(f"worker for {layout.slug} is still running (pid {note['pid']})")
+    require_idle(layout, note)
     fix = read_input(args.fix_file, "--fix-file")
     try:
         stored = json.loads(note.get("allow_tools") or "[]")
@@ -778,11 +884,22 @@ def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
         max_budget_usd=args.max_budget_usd,
         resume_id=session,
     )
-    note.update(model=model or "", effort=effort or "", allow_tools=json.dumps(allow_tools))
-    if args.max_budget_usd is not None:
-        note["max_budget_usd"] = f"{args.max_budget_usd:g}"
-    if args.fresh:
-        note["session_id"] = ""  # a fresh run that returns no id must not report the old one
+    # Re-read under the lock so two overlapping resumes cannot both pass the one-correction cap.
+    with delegation_lock(layout):
+        note, task = load_note(layout)
+        require_no_resume(note)
+        require_idle(layout, note)
+        # Validate output paths before spending the one-correction slot.
+        for name in dict.fromkeys(("last.md", "result.json", stdout_name(note["worker"]))):
+            task_file(task, name)
+        prepare_output(task_file(task, "worker.log"), append=True)
+        note.update(model=model or "", effort=effort or "", allow_tools=json.dumps(allow_tools), resumes="1")
+        if args.max_budget_usd is not None:
+            note["max_budget_usd"] = f"{args.max_budget_usd:g}"
+        if args.fresh:
+            note["session_id"] = ""  # a fresh run that returns no id must not report the old one
+        note.update(pid=str(os.getpid()), status="starting")
+        write_note(layout, note)
     stdin_path = None if note["worker"] == "agy" else args.fix_file.resolve()
     return execute(layout, note, command, stdin_path, args.timeout_seconds, "ab")
 
@@ -791,7 +908,7 @@ def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
 
 
 def pid_alive(pid: str) -> bool:
-    if not pid.isdigit() or int(pid) <= 0:
+    if not whole(pid) or int(pid) <= 0:
         return False
     try:
         os.kill(int(pid), 0)
@@ -912,6 +1029,12 @@ def inspect(layout: Layout) -> dict[str, object]:
     runs = note_runs(note)
     if runs:
         entry["runs"] = runs
+    try:
+        last_check = json.loads(note.get("last_check") or "null")
+    except ValueError:
+        last_check = None
+    if isinstance(last_check, dict):
+        entry["last_check"] = last_check
     has_final = False
     if worker in WORKERS and note.get("task"):
         try:
@@ -922,7 +1045,7 @@ def inspect(layout: Layout) -> dict[str, object]:
                 entry["steps"], entry["last_event"] = stream_progress(worker, task_file(task, "events.jsonl"))
         except (RunnerError, OSError):
             pass
-    timeout = int(note["timeout_seconds"]) if note.get("timeout_seconds", "").isdigit() else DEFAULT_TIMEOUT_SECONDS
+    timeout = int(note["timeout_seconds"]) if whole(note.get("timeout_seconds", "")) else DEFAULT_TIMEOUT_SECONDS
     if pid_alive(note.get("pid", "")):
         state = "running"
     elif has_final:
@@ -1048,26 +1171,29 @@ def cmd_cleanup(args: argparse.Namespace) -> dict[str, object]:
         raise RunnerError("cleanup removes the worktree and branch; rerun with --confirm after the user approves")
     repo = require_repo_root(args.repo_root)
     layout = Layout(repo, args.slug)
-    state = inspect(layout)["state"]
-    if state not in ("finished", "abandoned"):
-        raise RunnerError(f"refusing to clean up {layout.slug}: state is {state}")
-    removed = []
-    if os.path.lexists(layout.worktree):
-        require_registered_worktree(layout)
-        git(repo, "worktree", "remove", "--force", str(layout.worktree))
-        removed.append(str(layout.worktree))
-    if layout.note.is_file() or layout.note.is_symlink():
-        layout.note.unlink()
-        removed.append(str(layout.note))
-    if layout.review.is_symlink():
-        layout.review.unlink()
-        removed.append(str(layout.review))
-    elif layout.review.is_dir():
-        shutil.rmtree(inside(layout.review, layout.base))
-        removed.append(str(layout.review))
-    if layout.branch_exists():
-        git(repo, "branch", "-D", layout.branch)
-        removed.append(layout.branch)
+    lock = delegation_lock(layout) if layout.base.is_dir() else contextlib.nullcontext()
+    with lock:
+        state = inspect(layout)["state"]
+        if state not in ("finished", "abandoned"):
+            raise RunnerError(f"refusing to clean up {layout.slug}: state is {state}")
+        removed = []
+        if os.path.lexists(layout.worktree):
+            require_registered_worktree(layout)
+            git(repo, "worktree", "remove", "--force", str(layout.worktree))
+            removed.append(str(layout.worktree))
+        for path in (layout.note, layout.base / f"{layout.slug}.lock"):
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+                removed.append(str(path))
+        if layout.review.is_symlink():
+            layout.review.unlink()
+            removed.append(str(layout.review))
+        elif layout.review.is_dir():
+            shutil.rmtree(inside(layout.review, layout.base))
+            removed.append(str(layout.review))
+        if layout.branch_exists():
+            git(repo, "branch", "-D", layout.branch)
+            removed.append(layout.branch)
     return {"status": "cleaned", "slug": layout.slug, "previous_state": state, "removed": removed}
 
 
@@ -1113,7 +1239,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="use the registered worktree already created on delegate-code/<slug> (after the baseline check)",
     )
+    start.add_argument(
+        "--check-cmd",
+        help="finished-work check to record in the run note; it runs only through `check`, after the diff review",
+    )
     worker_flags(start)
+
+    check = sub.add_parser("check", help="run the recorded check once in the worktree, after reviewing the diff")
+    common(check)
+    check.add_argument("--check-cmd", help="default: the check command recorded by start --check-cmd")
+    check.add_argument("--timeout-seconds", type=int, default=DEFAULT_TIMEOUT_SECONDS)
 
     resume = sub.add_parser("resume", help="send one correction to the same or a fresh session")
     common(resume)
@@ -1144,6 +1279,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 COMMANDS = {
     "start": cmd_start,
     "resume": cmd_resume,
+    "check": cmd_check,
     "status": cmd_status,
     "bundle": cmd_bundle,
     "apply": cmd_apply,

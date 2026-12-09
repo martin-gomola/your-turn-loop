@@ -30,6 +30,9 @@ log = os.environ.get("FAKE_ARGV_LOG")
 if log:
     with open(log, "a") as handle:
         handle.write(json.dumps([name, *args]) + "\n")
+stdin_log = os.environ.get("FAKE_STDIN_LOG")
+if stdin_log:
+    Path(stdin_log).write_text(sys.stdin.read())
 resumed = "resume" in args or "--resume" in args or "--conversation" in args
 if mode == "denylog":
     sys.stderr.write('a tool required the "command" permission that headless mode cannot prompt for\n')
@@ -214,7 +217,7 @@ def test_rejects_invalid_model_effort_slug_and_session() -> None:
         rw.build_command("claude", "/bin/claude", full_access=False, task=Path("."), effort="huge")
     with pytest.raises(rw.RunnerError, match="session id"):
         rw.build_command("claude", "/bin/claude", full_access=False, task=Path("."), resume_id="-rm")
-    for slug in ("../x", "a..b", "-x", "a/b", "", "x" * 65, "foo.review", "foo.run"):
+    for slug in ("../x", "a..b", "-x", "a/b", "", "x" * 65, "foo.review", "foo.run", "foo.lock"):
         with pytest.raises(rw.RunnerError, match="--slug"):
             rw.check_slug(slug)
 
@@ -331,7 +334,7 @@ def test_agy_resume_updates_conversation_and_denied_is_permission(env, capsys, m
     assert code == 0 and out["session_id"] == "conv-1"
     argv = json.loads((env["root"] / "argv.log").read_text().splitlines()[0])
     assert "--sandbox" in argv and '{"permissions":{"allow":["command(npm)"]}}' in argv
-    assert argv[-1] == "-p=Add feature.txt.\n"
+    assert argv[-1].startswith("-p=Add feature.txt.\n\nTime limit: 1800s")
 
     monkeypatch.setenv("FAKE_MODE", "denied")
     code, out = call(capsys, "resume", "--slug", "agy-task", "--fix-file", str(env["task"] / "fix.md"),
@@ -709,22 +712,285 @@ def test_resume_fresh_starts_new_session_without_session_id(env, capsys, worker,
     assert out["session_id"] == session and rw.read_note(layout)["session_id"] == session
 
 
-def test_runs_accumulate_across_start_resume_and_fresh(env, capsys, monkeypatch) -> None:
+@pytest.mark.parametrize(("slug", "resume_extra", "tokens"), [("same", (), 5212), ("fresh", ("--fresh",), None)])
+def test_runs_accumulate_across_start_resume_and_fresh(env, capsys, monkeypatch, slug, resume_extra, tokens) -> None:
     monkeypatch.setenv("FAKE_USAGE", "1")
-    code, out = start(env, capsys, "claude")
+    code, out = start(env, capsys, "claude", slug)
     assert code == 0 and len(out["runs"]) == 1 and out["runs"][0]["tokens"] == 5212
-    assert resume(env, capsys, "feat", "claude")[0] == 0
-    monkeypatch.delenv("FAKE_USAGE")  # the fresh run reports no usage, so its summary differs
-    code, out = resume(env, capsys, "feat", "claude", "--fresh")
-    assert code == 0 and out["metrics"]["turns"] is None
+    if tokens is None:
+        monkeypatch.delenv("FAKE_USAGE")  # the fresh run reports no usage, so its summary differs
+    code, out = resume(env, capsys, slug, "claude", *resume_extra)
+    assert code == 0 and (out["metrics"]["turns"] is None) == (tokens is None)
     runs = out["runs"]
-    assert len(runs) == 3 and all(set(r) == {"wall_seconds", "turns", "cost_usd", "tokens"} for r in runs)
-    assert [r["tokens"] for r in runs] == [5212, 5212, None]
-    note = rw.read_note(rw.Layout(env["repo"], "feat"))
+    assert len(runs) == 2 and all(set(r) == {"wall_seconds", "turns", "cost_usd", "tokens"} for r in runs)
+    assert [r["tokens"] for r in runs] == [5212, tokens]
+    note = rw.read_note(rw.Layout(env["repo"], slug))
     assert json.loads(note["runs"]) == runs and json.loads(note["metrics"]) == runs[-1]
-    code, status = call(capsys, "status", "--slug", "feat", "--repo-root", str(env["repo"]))
+    code, status = call(capsys, "status", "--slug", slug, "--repo-root", str(env["repo"]))
     entry = status["delegations"][0]
     assert entry["runs"] == runs and entry["metrics"] == runs[-1]
+
+
+# ---------------------------------------------------------------- one-correction cap
+
+
+@pytest.mark.parametrize("first", [(), ("--fresh",)])
+def test_second_resume_and_second_fresh_are_rejected(env, capsys, first) -> None:
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    assert rw.read_note(layout)["resumes"] == "0"
+    assert resume(env, capsys, "feat", "codex", *first)[0] == 0
+    assert rw.read_note(layout)["resumes"] == "1"
+    runs_before = rw.read_note(layout)["runs"]
+    for extra in ((), ("--fresh",)):
+        code, out = resume(env, capsys, "feat", "codex", *extra)
+        assert code == rw.ERROR_EXIT_CODE and "at most one correction resume" in out["error"]
+        assert "report" in out["error"]
+    note = rw.read_note(layout)
+    assert note["resumes"] == "1" and note["runs"] == runs_before  # nothing ran
+    with pytest.raises(rw.RunnerError, match="at most one correction"):
+        rw.cmd_resume(rw.parse_args(["resume", "--slug", "feat", "--fix-file", str(env["task"] / "fix.md"),
+                                     "--repo-root", str(env["repo"]), "--binary", str(env["bin"] / "codex")]))
+
+
+@pytest.mark.parametrize(("resumes", "ok"), [(None, True), ("", True), ("x1", False), ("-1", False), ("²", False)])
+def test_legacy_or_malformed_resume_count(env, capsys, resumes, ok) -> None:
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    note = rw.read_note(layout)
+    note.pop("resumes")
+    if resumes is not None:
+        note["resumes"] = resumes
+    rw.write_note(layout, note)
+    code, out = resume(env, capsys, "feat", "codex")
+    if ok:
+        assert code == 0 and rw.read_note(layout)["resumes"] == "1"
+    else:
+        assert code == rw.ERROR_EXIT_CODE and "resumes is not a whole number" in out["error"]
+
+
+# ---------------------------------------------------------------- finished-work check
+
+
+def check(env: dict[str, Path], capsys, slug: str = "feat", *extra: str) -> tuple[int, dict]:
+    return call(capsys, "check", "--slug", slug, "--repo-root", str(env["repo"]), *extra)
+
+
+def test_start_records_check_cmd_but_never_runs_it(env, capsys) -> None:
+    marker = env["root"] / "ran"
+    code, out = start(env, capsys, "codex", "feat", "--check-cmd", f"touch {marker}")
+    assert code == 0 and "check" not in out
+    assert not marker.exists() and not (env["task"] / "check.log").exists()
+    assert resume(env, capsys, "feat", "codex")[0] == 0
+    assert not marker.exists()  # resume never runs it either: the worker may have edited the check's files
+    note = rw.read_note(rw.Layout(env["repo"], "feat"))
+    assert note["check_cmd"] == f"touch {marker}" and "last_check" not in note
+
+
+def test_check_passes_and_is_persisted_and_shown_in_status(env, capsys) -> None:
+    assert start(env, capsys, "codex", "feat", "--check-cmd", "cat feature.txt; echo oops >&2")[0] == 0
+    code, out = check(env, capsys)
+    log = env["task"] / "check.log"
+    assert code == 0 and out["status"] == "ok" and out["slug"] == "feat"
+    assert out["check"] == {"command": "cat feature.txt; echo oops >&2", "passed": True, "exit_code": 0,
+                            "timed_out": False, "log_path": str(log)}
+    assert log.read_text() == "first\noops\n"  # stdout and stderr combined
+    note = rw.read_note(rw.Layout(env["repo"], "feat"))
+    assert json.loads(note["last_check"]) == {"passed": True, "exit_code": 0, "timed_out": False}
+    assert note["status"] == "ok" and note["pid"] == ""  # restored after the check
+    code, status = call(capsys, "status", "--slug", "feat", "--repo-root", str(env["repo"]))
+    entry = status["delegations"][0]
+    assert entry["last_check"] == {"passed": True, "exit_code": 0, "timed_out": False}
+    assert entry["state"] == "finished"
+    assert resume(env, capsys, "feat", "codex")[0] == 0
+    assert "last_check" not in rw.read_note(rw.Layout(env["repo"], "feat"))  # a new run clears it
+
+
+def test_check_failure_is_reported_without_resuming(env, capsys) -> None:
+    assert start(env, capsys, "codex", "feat", "--check-cmd", "echo failing; exit 3")[0] == 0
+    code, out = check(env, capsys)
+    assert code == rw.STATUS_EXIT_CODES["failed"] and out["status"] == "failed"
+    assert out["check"]["passed"] is False and out["check"]["exit_code"] == 3 and out["check"]["timed_out"] is False
+    assert (env["task"] / "check.log").read_text() == "failing\n"
+    assert len((env["root"] / "argv.log").read_text().splitlines()) == 1  # never auto-resumed
+    note = rw.read_note(rw.Layout(env["repo"], "feat"))
+    assert note["resumes"] == "0" and json.loads(note["last_check"])["passed"] is False
+
+
+def test_check_timeout_kills_its_process_group(env, capsys) -> None:
+    child = env["root"] / "child.pid"
+    assert start(env, capsys)[0] == 0
+    began = time.monotonic()
+    code, out = check(env, capsys, "feat", "--timeout-seconds", "2", "--check-cmd", f"sleep 30 & echo $! > {child}; wait")
+    assert time.monotonic() - began < 15
+    assert code == 124 and out["status"] == "timeout" and out["check"]["timed_out"] is True
+    assert out["check"]["exit_code"] == 124 and out["check"]["passed"] is False
+    pid = int(child.read_text())
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(pid, signal.SIGKILL)
+        pytest.fail("check child survived the timeout")
+
+
+def test_check_needs_a_command_and_accepts_an_override(env, capsys) -> None:
+    assert start(env, capsys)[0] == 0
+    code, out = check(env, capsys)
+    assert code == rw.ERROR_EXIT_CODE and "no check command" in out["error"]
+    code, out = check(env, capsys, "feat", "--check-cmd", "make\ttest")
+    assert code == rw.ERROR_EXIT_CODE and "--check-cmd" in out["error"]
+    code, out = check(env, capsys, "feat", "--check-cmd", "cat feature.txt")
+    assert code == 0 and out["check"]["command"] == "cat feature.txt"
+
+
+def test_check_refused_while_worker_runs(env, capsys) -> None:
+    assert start(env, capsys, "codex", "feat", "--check-cmd", "true")[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    sleeper = subprocess.Popen(["sleep", "30"])
+    try:
+        note = rw.read_note(layout)
+        note["pid"] = str(sleeper.pid)
+        rw.write_note(layout, note)
+        code, out = check(env, capsys)
+        assert code == rw.ERROR_EXIT_CODE and "still running" in out["error"]
+        assert not (env["task"] / "check.log").exists()
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def test_check_never_writes_through_hard_link_or_symlink(env, capsys) -> None:
+    assert start(env, capsys, "codex", "feat", "--check-cmd", "cat feature.txt")[0] == 0
+    external = env["root"] / "external.log"
+    external.write_text("keep me\n")
+    log = env["task"] / "check.log"
+    os.link(external, log)
+    assert check(env, capsys)[0] == 0
+    assert log.read_text() == "first\n" and external.read_text() == "keep me\n"
+    log.unlink()
+    log.symlink_to(env["task"] / "brief.md")
+    assert check(env, capsys)[0] == 0
+    assert (env["task"] / "brief.md").read_text() == "Add feature.txt.\n"
+    assert not log.is_symlink() and log.read_text() == "first\n"
+
+
+def test_active_check_reports_running_and_blocks_cleanup_and_resume(env, capsys) -> None:
+    repo = env["repo"]
+    assert start(env, capsys)[0] == 0
+    ready, release = env["root"] / "ready", env["root"] / "release"
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT_PATH), "check", "--slug", "feat", "--repo-root", str(repo),
+         "--check-cmd", f"touch {ready}; while [ ! -e {release} ]; do sleep 0.1; done"],
+        stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        for _ in range(100):
+            if ready.exists():
+                break
+            time.sleep(0.1)
+        assert ready.exists()
+        code, status = call(capsys, "status", "--slug", "feat", "--repo-root", str(repo))
+        entry = status["delegations"][0]
+        assert entry["state"] == "running" and entry["run_status"] == "checking"
+        code, out = call(capsys, "cleanup", "--slug", "feat", "--confirm", "--repo-root", str(repo))
+        assert code == rw.ERROR_EXIT_CODE and "state is running" in out["error"]
+        code, out = resume(env, capsys, "feat", "codex")
+        assert code == rw.ERROR_EXIT_CODE and "still running" in out["error"]
+        code, out = check(env, capsys, "feat", "--check-cmd", "true")
+        assert code == rw.ERROR_EXIT_CODE and "still running" in out["error"]
+    finally:
+        release.touch()
+        stdout, _ = proc.communicate(timeout=30)
+    assert proc.returncode == 0 and json.loads(stdout)["status"] == "ok"
+    note = rw.read_note(rw.Layout(repo, "feat"))
+    assert note["status"] == "ok" and note["pid"] == "" and note["resumes"] == "0"
+    assert (repo / ".delegate-code" / "feat.lock").exists()
+    assert call(capsys, "cleanup", "--slug", "feat", "--confirm", "--repo-root", str(repo))[0] == 0
+    assert not (repo / ".delegate-code" / "feat.lock").exists()
+
+
+def test_overlapping_resumes_send_only_one_correction(env, capsys) -> None:
+    import threading
+
+    assert start(env, capsys)[0] == 0
+    argv = ["resume", "--slug", "feat", "--fix-file", str(env["task"] / "fix.md"),
+            "--repo-root", str(env["repo"]), "--binary", str(env["bin"] / "codex")]
+    barrier = threading.Barrier(2)
+    results: list[object] = []
+
+    def run() -> None:
+        args = rw.parse_args(argv)
+        barrier.wait()
+        try:
+            results.append(rw.cmd_resume(args))
+        except rw.RunnerError as exc:
+            results.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    errors = [r for r in results if isinstance(r, rw.RunnerError)]
+    assert len(results) == 2 and len(errors) == 1, results
+    assert "at most one correction" in str(errors[0]) or "still running" in str(errors[0])
+    assert len((env["root"] / "argv.log").read_text().splitlines()) == 2  # start plus one resume
+    assert rw.read_note(rw.Layout(env["repo"], "feat"))["resumes"] == "1"
+
+
+def test_resume_output_prep_error_does_not_spend_correction_slot(env, capsys) -> None:
+    assert start(env, capsys)[0] == 0
+    log = env["task"] / "worker.log"
+    log.unlink()
+    log.symlink_to(env["task"] / "missing-target")
+    code, out = resume(env, capsys, "feat", "codex")
+    assert code == rw.ERROR_EXIT_CODE and "linked or special file" in out["error"]
+    assert rw.read_note(rw.Layout(env["repo"], "feat"))["resumes"] == "0"
+    log.unlink()
+    code, out = resume(env, capsys, "feat", "codex")
+    assert code == 0 and rw.read_note(rw.Layout(env["repo"], "feat"))["resumes"] == "1"
+
+
+@pytest.mark.parametrize("bad", ["", "   ", "make test\nrm -rf x", "make\ttest", "a\x7fb", "echo 'a b'"])
+def test_invalid_check_cmd_rejected_before_touching_repo(env, capsys, bad) -> None:
+    code, out = start(env, capsys, "codex", "feat", f"--check-cmd={bad}")
+    assert code == rw.ERROR_EXIT_CODE and "--check-cmd" in out["error"]
+    assert not (env["repo"] / ".delegate-code").exists()
+    assert run_git(env["repo"], "branch", "--list", "delegate-code/*") == ""
+
+
+def test_write_note_rejects_every_line_break() -> None:
+    for value in ("a\nb", "a\rb", "a\x85b", "a b", "a b", "a\x0bb", "tail "):
+        assert not rw.one_line(value), repr(value)
+    assert rw.one_line("") and rw.one_line("plain value")
+
+
+# ---------------------------------------------------------------- timeout line in the runtime prompt
+
+
+@pytest.mark.parametrize("worker", rw.WORKERS)
+def test_timeout_line_reaches_worker_but_not_brief_or_bundle(env, capsys, monkeypatch, worker) -> None:
+    stdin_log = env["root"] / "stdin.txt"
+    monkeypatch.setenv("FAKE_STDIN_LOG", str(stdin_log))
+    code, out = start(env, capsys, worker, "feat", "--timeout-seconds", "900")
+    assert code == 0, out
+    expected = "Add feature.txt.\n\nTime limit: 900s (the runner stops the process when this limit expires).\n"
+    if worker == "agy":
+        assert last_argv(env)[-1] == f"-p={expected}" and stdin_log.read_text() == ""
+        assert not (env["task"] / "runtime-brief.md").exists()
+    else:
+        assert stdin_log.read_text() == expected
+        assert (env["task"] / "runtime-brief.md").read_text() == expected
+    assert (env["task"] / "brief.md").read_text() == "Add feature.txt.\n"
+    assert call(capsys, "bundle", "--slug", "feat", "--repo-root", str(env["repo"]))[0] == 0
+    assert (env["repo"] / ".delegate-code" / "feat.review" / "brief.md").read_text() == "Add feature.txt.\n"
+    assert resume(env, capsys, "feat", worker)[0] == 0
+    resumed = last_argv(env)[-1] if worker == "agy" else stdin_log.read_text()
+    assert "Time limit" not in resumed  # passed once, on start
 
 
 def test_failed_fresh_resume_drops_previous_session_id(env, capsys, monkeypatch) -> None:

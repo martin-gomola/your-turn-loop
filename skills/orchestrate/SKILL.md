@@ -1,7 +1,7 @@
 ---
 name: orchestrate
 metadata:
-  version: "0.4.4"
+  version: "0.5.0"
 description: Takes one goal with several parts, splits it into tasks, assigns a worker and reviewer among the local Codex, Claude Code and Antigravity CLIs and routes images, then runs the Your Turn Loop skills to the end without the user pasting between agents. Use when the user has a multi-task goal to coordinate across agents, names roles such as "worker codex, reviewer claude", or asks the agent to orchestrate. Avoid for a single brief, one read-only review, one delegation of one scoped task, an image alone, or work the current agent should do itself.
 ---
 
@@ -39,10 +39,12 @@ rules 1, 2 and 3 in this order:
    instructions (`AGENTS.md`, `CLAUDE.md` or the agent's global instructions),
    such as `Your Turn roles: worker codex, reviewer claude` (with optional
    model and effort hints in parentheses). Say where the roles came from.
-3. **Proposal.** Otherwise propose `codex` as worker for routine code and
-   `claude` for hard design. As reviewer, propose an installed CLI among
-   `claude`, `codex` and `gemini` that is neither that worker nor you. Ask the
-   user once and wait for the answer before the first delegation.
+3. **Proposal.** Otherwise propose, from the installed CLIs, the ones that
+   suit the task and keep the boundaries above: a worker among `codex`,
+   `claude` and `agy` that is neither you nor Cursor, and a reviewer among
+   `claude`, `codex` and `gemini` that is neither that worker, nor you, nor
+   Cursor. Ask the user once and wait for the answer before the first
+   delegation, because roles decide whose quota and judgment the goal uses.
 
 If no hint is given, keep each CLI's default model and effort. Pass optional
 model or effort flags only after you confirm them in that CLI's `--help`.
@@ -56,11 +58,16 @@ and ask. Do not swap in another agent without the user's approval.
 
 ## Workflow
 
-1. **Pin the goal.** State the goal, the done criteria and what is out of scope
-   in a few lines. Settle open points as `what-to-ask` does.
-2. **Plan.** Split the goal as `delegate-code` describes under "Several
-   delegations". For two or more code tasks, keep its `plan.md`.
-   Write the goal, the done criteria and what is out of scope at the top of that `plan.md`. Each
+Keep the goal, the done criteria and what is out of scope in view; they are
+what the final report is judged against. Sequence work freely except where
+the order below matters, for the reason given.
+
+1. **Goal and plan.** State the goal, the done criteria and what is out of
+   scope in a few lines. Settle roles before the first delegation, so no work
+   runs under an agent the user has not accepted. Split the goal as
+   `delegate-code` describes under "Several delegations". For two or more
+   code tasks, keep its `plan.md`, so later tasks and the report share one
+   record. Write the goal, the done criteria and what is out of scope at the top of that `plan.md`. Each
    delegated task costs a brief, a worktree, a worker run and a review, and
    uses the user's quota. Delegate a part only when it is independent of the
    others or too large to review as one diff. Keep tightly coupled or small
@@ -68,17 +75,24 @@ and ask. Do not swap in another agent without the user's approval.
    (code, image, review, or local for a task you do yourself) and, for code,
    its worker. Show the plan and roles to the user in a short table. If no
    role waits on the user, start.
-3. **Brief each task** with `what-to-ask`. Carry in the progress notes that
-   `delegate-code` keeps for later tasks.
-4. **Run each task** in the order the plan allows:
-   - code: `delegate-code` with the task's worker;
+2. **Brief each task.** When `orchestrate` composes `delegate-code`, this
+   rule replaces its use of `what-to-ask` whenever installed: use `what-to-ask`
+   when you turn rough or ambiguous notes into a brief, and write `brief.md`
+   directly when the goal, scope and check are already clear. Either way,
+   `delegate-code` sets the brief's format and required contents, and you
+   carry in the progress notes it keeps from earlier tasks.
+3. **Run each task** once what it depends on is in place:
+   - code: `delegate-code` with the task's worker. Commit every prerequisite
+     task on `HEAD` before you start a dependent worktree, because a
+     worktree only sees what `HEAD` holds;
    - image: your own image tool, or `codex-image`;
    - review of a plan or design before building: `second-opinion` with the
      reviewer;
    - local: do it yourself.
-5. **Review and stuck-worker consult.** For every code task, follow
-   `delegate-code`'s verification. Then run its independent review through
-   `second-opinion` with the reviewer resolved above. If you have no reviewer,
+4. **Review and stuck-worker consult.** Before you ask for merge approval,
+   follow `delegate-code`'s verification for every code task. Then run its
+   independent review through `second-opinion` with the reviewer resolved
+   above, so the judgment comes from neither the planner nor the worker. If you have no reviewer,
    because no eligible third CLI is installed or the user declines one, run
    that review only when the change is risky. When a correction changes more
    than a few lines and you have a reviewer, you may run one delta review in
@@ -89,7 +103,11 @@ and ask. Do not swap in another agent without the user's approval.
    read-only diagnostic pass through `second-opinion` on the brief, diff and
    error output. Then stop and report to the user. Report the reviewer's
    answer as `second-opinion` requires.
-6. **Stop only when the user must act:**
+5. **Stop only when the user must act**, because each of these needs a human
+   choice or permission. The companion skills' own preflight and access gates
+   still apply, such as confirming overlapping uncommitted edits before a
+   worktree, approving `.delegate-code/` or `.second-opinion/` ignore setup,
+   or approving full access or a spend cap:
    - to confirm proposed roles, or to name a role whose CLI is missing;
    - for a decision that changes the result;
    - for a worker's `NEEDS_CONTEXT` question that the repository and this
@@ -116,7 +134,7 @@ and ask. Do not swap in another agent without the user's approval.
    before pausing. The user can then review and approve ready tasks together.
    Otherwise keep going until every task is ready to merge, merged, failed,
    blocked or waiting on the user.
-7. **Report** one table for the goal.
+6. **Report** one table for the goal.
    When `plan.md` exists, judge its done criteria against each code task's brief and worktree, including a task that is ready to merge and not yet on `HEAD`. A criterion that no brief states is one more table row with status `not started`. Do not start that row. Add no such row when every criterion is already stated in some brief. Skip this judgment while any planned code task is failed, blocked or still running, and name that task in the table.
 
    | Task | Agent and role | Status | Check | Metrics | Left for you |

@@ -4,28 +4,29 @@ Load this reference when checking running or leftover delegations in `.delegate-
 
 ## Check on Delegations
 
-When the user asks how a delegation is going, or what is left in `.delegate-code/`, read each `.delegate-code/*.run` note and its worktree. Only read; change nothing.
+When the user asks how a delegation is going, or what is left in `.delegate-code/`, run the runner's read-only `status`; it reads each `.delegate-code/*.run` note and its worktree and changes nothing.
 
-- **Progress.** Report the time since `started` and the files changed so far (`git -C .delegate-code/<slug> status --short`), which works for every worker. For Codex, also give the last step from the tail of `$TASK/events.jsonl` in plain words, such as "ran the tests" or "edited src/list.py". Claude and Antigravity write nothing until they finish.
+- **Progress.** Report `elapsed_seconds` and `changed_files`, which work for every worker. For Codex and Claude, `status` also reports `steps` and `last_event` from `$TASK/events.jsonl` while the worker runs; give the last step in plain words, such as "ran the tests" or "edited src/list.py". Antigravity writes `result.json` only at the end, so changed files are its only progress signal.
 - **State.**
-  - `running`: `pid` is set and `kill -0 <pid>` succeeds;
+  - `running`: the run note's `pid` is alive (the worker's, or a step 8 `check` with `run_status` `checking`);
   - `finished`: the final message exists (`last.md` or `result.json` in `task`) and is not yet reviewed or merged;
   - `abandoned`: no live process, no final message, and the time limit has passed;
   - `unknown`: anything else, including a worktree with no note. Never call it abandoned without that evidence.
-- **Cleanup.** List what each finished or abandoned worktree holds (changes, commits, or nothing) and offer to review, keep, or remove it. Remove a worktree, its branch, and its note only after the user approves, and never remove one that is `running` or `unknown`.
+- **Cleanup.** List what each finished or abandoned worktree holds (changes, commits, or nothing) and offer to review, keep, or remove it. Remove it only with `cleanup --confirm` after the user approves; `cleanup` refuses `running` and `unknown` delegations.
 
-With `scripts/run_worker.py` (from the repository root, `$SKILL` being this skill's folder):
+From the repository root, `$SKILL` being this skill's folder:
 
 ```sh
 python3 "$SKILL/scripts/run_worker.py" status                 # every delegation; changes nothing
 python3 "$SKILL/scripts/run_worker.py" status --slug csv-export
+python3 "$SKILL/scripts/run_worker.py" check --slug csv-export    # after reviewing the diff and check-file edits
 python3 "$SKILL/scripts/run_worker.py" bundle --slug csv-export   # review bundle + fingerprint
 python3 "$SKILL/scripts/run_worker.py" apply --slug csv-export \
   --expected-fingerprint <hash from bundle> --confirm        # only after the user approves
 python3 "$SKILL/scripts/run_worker.py" cleanup --slug csv-export --confirm
 ```
 
-`status` reports each delegation's `state`, `elapsed_seconds`, `changed_files` and, for Codex, `last_event` (type and a short summary from `events.jsonl`). `state` follows the rules above exactly; the run status recorded in the note (`ok`, `failed`, `timeout` and so on) is reported separately as `run_status` and never makes a run `finished` without a final message, so a recent failed run stays `unknown` until its time limit passes. `bundle` and `apply` build the patch from the fingerprinted tree (`git diff --binary HEAD <tree>`), so later index edits cannot change what was reviewed. `apply` fails without touching the main checkout when the fingerprint differs; it never removes the worktree, so rerun the check command in the main checkout before `cleanup`. `cleanup` refuses `running` and `unknown` delegations.
+`status` reports each delegation's `state`, `elapsed_seconds`, `changed_files`, `last_check` after a `check` (a later `start` or `resume` clears it), and, for Codex and Claude, `steps` and `last_event` (type and a short summary from `events.jsonl`). `state` follows the rules above exactly; the run status recorded in the note (`ok`, `failed`, `timeout` and so on) is reported separately as `run_status` and never makes a run `finished` without a final message, so a recent failed run stays `unknown` until its time limit passes. `bundle` and `apply` build the patch from the fingerprinted tree (`git diff --binary HEAD <tree>`), so later index edits cannot change what was reviewed. `apply` fails without touching the main checkout when the fingerprint differs; it never removes the worktree, so rerun the check command in the main checkout before `cleanup`. `cleanup` refuses `running` and `unknown` delegations and also removes `<slug>.lock`.
 
 ## Several Delegations
 

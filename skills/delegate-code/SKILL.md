@@ -1,7 +1,7 @@
 ---
 name: delegate-code
 metadata:
-  version: "0.15.0"
+  version: "0.16.0"
 description: Delegates a scoped implementation task to a local Codex, Claude Code or Antigravity CLI in its own git worktree, then reviews the diff and the returned Outcome and Next step. Use when the user asks to hand coding work to Codex, Claude or Antigravity from another agent. Avoid for read-only opinions, image generation, or work the current agent should do itself.
 ---
 
@@ -17,27 +17,28 @@ Use this workflow to give a write task to another local agent while the calling 
 
 Use the worker the user names. If the user names none, ask, or pick `codex` for routine work and `claude` for hard design. Never delegate to the agent you are running in. Any of these agents, or Cursor, can be the caller. Cursor is never a worker. Use `second-opinion` for a read-only second opinion and `codex-image` for images.
 
-**Code Mode runner.** When Python 3.12+ is available, use `scripts/run_worker.py` for steps 6, 7, 8 and 9 instead of hand-built shell pipelines. The runner uses only the standard library and lives in this skill's folder. Run it from the repository root as `python3 <skill-dir>/scripts/run_worker.py <subcommand>`. The runner resolves the worker binary on `PATH` (never a shell alias). It validates every slug, path, model and session id, and prints one JSON object per call:
+**Code Mode runner.** `scripts/run_worker.py` is the only execution path for steps 6, 7, 8 and 9: never hand-build worker pipelines, watchdogs, run notes, fingerprints, applies or cleanup. It needs Python 3.12+, uses only the standard library and lives in this skill's folder. Run it from the repository root as `python3 <skill-dir>/scripts/run_worker.py <subcommand>`. The runner resolves the worker binary on `PATH` (never a shell alias). It validates every slug, path, model, session id and check command, and prints one JSON object per call:
 
 | Subcommand | Workflow step | What it does |
 | --- | --- | --- |
-| `start` | 6, 7 | Checks `.delegate-code/` is ignored, uses the step 4 worktree (`--existing-worktree`) or creates it, reads `$TASK/brief.md` unless `--brief-file` names another, writes the run note, runs the worker in restricted mode (unless `--full-access`) under a 1800 s watchdog, and returns `status`, `session_id`, `worker_status`, `outcome`, `next_step` and `metrics` (`wall_seconds`, `turns`, `cost_usd`, tokens; `null` when the CLI reports none) |
-| `resume` | 8 | Sends `--fix-file` to the same session (or, with `--fresh`, a new session in the same worktree) with the same access mode and records the latest session id, `metrics` and every run's summary in `runs`; a capped Claude run needs the remaining `--max-budget-usd` |
-| `status` | checks | Read-only `running`, `finished`, `abandoned` or `unknown` per delegation, with the last run's `metrics` summary, `runs`, and, for Codex and Claude, `steps` so far and `last_event` (the latest command, edited file or message) while the worker runs |
+| `start` | 6, 7 | Checks `.delegate-code/` is ignored, uses the step 4 worktree (`--existing-worktree`) or creates it, reads `$TASK/brief.md` unless `--brief-file` names another, writes the run note, runs the worker in restricted mode (unless `--full-access`) under a 1800 s watchdog (`--timeout-seconds`), and returns `status`, `session_id`, `worker_status`, `outcome`, `next_step` and `metrics` (`wall_seconds`, `turns`, `cost_usd`, tokens; `null` when the CLI reports none). The worker's prompt gets one appended `Time limit: <seconds>s` line; `$TASK/brief.md` stays the clean brief. `--check-cmd '<check>'` only records the brief's check in the run note for `check`; `start` never runs it |
+| `check` | 8 | After you inspect the diff, runs the recorded (or `--check-cmd`) check once in the worktree with `/bin/sh`, writes `$TASK/check.log`, records `last_check`, and returns `check` (`command`, `passed`, `exit_code`, `timed_out`, `log_path`); exit 0 only when it passes. It refuses while a worker or check runs, and `status` shows `running` while it runs |
+| `resume` | 8 | Sends `--fix-file` to the same session (or, with `--fresh`, a new session in the same worktree) with the same access mode, clears `last_check`, and records the latest session id, `metrics` and every run's summary in `runs`; a capped Claude run needs the remaining `--max-budget-usd`. It allows one correction per delegation: a second `resume` or `resume --fresh` exits 2 |
+| `status` | checks | Read-only `running`, `finished`, `abandoned` or `unknown` per delegation, with the last run's `metrics` summary, `runs`, `last_check`, and, for Codex and Claude, `steps` so far and `last_event` (the latest command, edited file or message) from `events.jsonl` |
 | `bundle` | 8 | Writes `.delegate-code/<slug>.review/` and returns the `fingerprint` without staging anything in the worktree; `--since-fingerprint <earlier>` also writes `delta.patch` with only the changes since that bundle |
 | `apply` | 9 | With `--confirm`, refuses a `--expected-fingerprint` mismatch, then `git apply`s the fingerprinted tree's diff into the main checkout; keeps the worktree |
 | `cleanup` | 9 | With `--confirm`, removes a `finished` or `abandoned` worktree, run note, review folder and branch |
 
-The runner does not replace any rule below. The caller still writes the brief, runs the check command and reviews the diff. The caller passes `--full-access`, `--confirm` or a spend cap only after the user approves it. A `null` `worker_status`, `outcome` or `next_step` means the run is unverified.
+The runner does not replace any rule below. The caller still writes the brief and reviews the diff. The runner never runs the check on its own: the worker may have edited the check's files (`Makefile`, tests, config), and the check runs with your permissions, so inspect those edits before `check`. The runner never retries on its own, even when `check` fails. The caller passes `--full-access`, `--confirm` or a spend cap only after the user approves it. A `null` `worker_status`, `outcome` or `next_step` means the run is unverified.
 
-Before step 6, read `references/providers.md` for exact CLI flags, resume syntax, model and effort flags, spend caps, watchdog wrapping and troubleshooting. When you check existing delegations, clean up `.delegate-code/`, or split one request into several delegations, read `references/multi-and-status.md`.
+Before step 6, read `references/providers.md` for the exact CLI flags the runner uses, model and effort flags, spend caps, status classification and troubleshooting. When you check existing delegations, clean up `.delegate-code/`, or split one request into several delegations, read `references/multi-and-status.md`.
 
 Once the user asks for the delegation, these steps need no further approval: reading repository files, writing the brief and plan in a temporary directory, creating the worktree and branch under an ignored `.delegate-code/`, running the check command and the worker in restricted mode, reading diffs, running `second-opinion` reviews, and sending the one correction. Ask the user before full access, a spend above the user's limit, applying or merging, and anything outside the repository.
 
 ## Workflow
 
 1. **Confirm the handoff.** Delegate only when the user asked another agent to do the work. If the task is unclear, touches secrets or production, or needs decisions nobody has made yet, ask the user before delegating.
-2. **Write the brief** in `brief.md` in a new temporary directory outside the repository. Create it with `mktemp -d` and use its absolute path as `$TASK`. Use `what-to-ask` if it is installed. The worker sees none of this chat, so the brief must stand on its own. It states:
+2. **Write the brief** in `brief.md` in a new temporary directory outside the repository. Create it with `mktemp -d` and use its absolute path as `$TASK`. Use `what-to-ask` if it is installed and the task notes are rough or ambiguous. The worker sees none of this chat, so the brief must stand on its own. It states:
    - the goal and the done criteria;
    - the files the worker may change, as a list of paths or globs, and what must not change (step 8 checks the diff against this list). Before you settle the list, search for every type, enum, `Literal`, schema or registry the change extends and add the file that defines it; a missing definition file is the usual avoidable `BLOCKED`;
    - decisions already settled. If code evidence contradicts one, the worker stops and flags it as `BLOCKED` or `NEEDS_CONTEXT` instead of silently working around it;
@@ -74,7 +75,7 @@ Once the user asks for the delegation, these steps need no further approval: rea
    Leave out credentials, private data, and chat history the task does not need. Reread the brief as the worker would read it. Fill anything the worker would have to guess from the repo or chat. Ask the user only if a guess would change the result. Unless the user approves it first, remove any step the worker must not take (migration, deletion, production or network side effect).
 3. **Preflight.**
    - Run `which -a <worker>`, `<worker> --version` and the command's `--help` (`codex exec --help`, `claude --help` or `agy --help`). Use only flags the help lists.
-   - If `type -a <worker>` shows a shell function or alias that wraps the CLI, bypass the wrapper in step 6. Call the resolved binary path from `which -a <worker>`, or invoke `command <worker>` with the intended arguments. The wrapper then cannot widen access or break flag order.
+   - If `type -a <worker>` shows a shell function or alias that wraps the CLI, the runner already bypasses it by resolving the binary on `PATH`. To pin one of several binaries from `which -a <worker>`, pass `--binary <path>`.
    - Run `git check-ignore -q .delegate-code/x`. If `.delegate-code/` is not ignored, ask the user once whether to ignore both `.second-opinion/` and `.delegate-code/` in this repository. If the user agrees, add the missing ones to `.git/info/exclude` (or `.gitignore` if the user prefers):
 
      ```sh
@@ -98,12 +99,12 @@ Once the user asks for the delegation, these steps need no further approval: rea
    - If the brief creates a new test file absent on `HEAD`, run an existing sibling test or toolchain check as the baseline instead. Let it finish before launching the worker; never leave an overlapping build running in the worktree.
    - Record the baseline result. For step 8, list the files the check depends on (test files, fixtures, check script or config).
 5. **Choose the access mode.**
-   - **Restricted** (default): the worker edits files in the worktree and runs only the commands it needs. With the runner, add `--allow-preset read-only` so a Claude or Antigravity worker is not denied harmless inspection commands (`ls`, `wc`, `head`, `grep`, `rg`, and for Claude `git status`, `diff`, `log`, `show`).
+   - **Restricted** (default): the worker edits files in the worktree and runs only the commands it needs. Add `--allow-preset read-only` so a Claude or Antigravity worker is not denied harmless inspection commands (`ls`, `wc`, `head`, `grep`, `rg`, and for Claude `git status`, `diff`, `log`, `show`).
    - **Full access**: no approvals and no worker sandbox. Use it only when the user asks for it for this run or states it in standing instructions. The worktree is then the only boundary, so the no-edit-outside rule and step 8's scope check matter more.
-6. **Run the worker** from inside the worktree (`cd .delegate-code/<slug>`). Run it in the background when the host supports it. With the runner, create the worktree and run the baseline as in step 4, then launch with `start --existing-worktree`. The runner checks that the path is a registered worktree on `delegate-code/<slug>` with no run note yet. Without the runner, follow `references/providers.md` for the exact command, optional model and effort flags, spend cap and run note (`.delegate-code/<slug>.run`). That file also covers the hard watchdog (`perl -e 'alarm shift; exec @ARGV' 1800` or `timeout 1800`) and status classification (`ok`, `empty`, `timeout`, `failed`).
+6. **Run the worker** with `start --existing-worktree --check-cmd '<the brief's check command>'` from the repository root, in the background when the host supports it. The runner checks that the path is a registered worktree on `delegate-code/<slug>` with no run note yet, runs the worker inside it, writes the run note (`.delegate-code/<slug>.run`), and stops the worker's process group when the time limit expires (status `timeout`, exit 124). `--check-cmd` records the check for step 8 and runs nothing; leave it out only when the check is visual, live or outside the repository.
    - If the status is anything other than `ok`, treat the run as failed. Do not switch to another agent or API without asking the user.
    - Separate ordinary obstacles from hard blockers. Ordinary obstacles are missing local context answerable from the repo and transient environment glitches safe to retry. Resolve them before stopping. Hard blockers are withheld permissions, quota limits, outside-directory edits and unapproved side effects. On a hard blocker, stop immediately.
-7. **Read the result** from `last.md` (Codex), `result` in `result.json` (Claude) or `response` in `result.json` (Antigravity). Take `Status`, `Outcome` and `Next step`. If they are missing, treat the run as unverified, not failed:
+7. **Read the result** from the JSON reply: `status`, `session_id`, `worker_status`, `outcome` and `next_step`; the full final message is at `final_message_path`. If the handoff fields are `null`, treat the run as unverified, not failed:
    - `DONE`: go to step 8.
    - `DONE_WITH_CONCERNS`: go to step 8 and verify each concern.
    - `NEEDS_CONTEXT`: answer from the repository or chat, or ask the user. Then send the answers as a resumed correction. Do not resend the unchanged brief.
@@ -111,42 +112,25 @@ Once the user asks for the delegation, these steps need no further approval: rea
 8. **Verify it yourself.** The caller does not rely on the worker's report:
    - check scope with `git -C .delegate-code/<slug> status --short` and `git -C .delegate-code/<slug> diff HEAD` (which covers both unstaged edits and any manually staged files, while `git status --short` lists new `??` files), and confirm that `git status --short` in the main checkout shows no new changes;
    - list and review every changed file outside the brief's allowed file list, even when the edit looks harmless;
-   - run the brief's check command in the worktree and compare it with the step 4 baseline;
-   - if the diff touches any file the check depends on, review those edits first, report them, and confirm that no test was weakened, skipped or deleted;
-   - review the diff against the brief.
+   - if the diff touches any file the check depends on, review those edits before running anything, report them, and confirm that no test was weakened, skipped or deleted and no check file runs unexpected commands;
+   - review the diff against the brief;
+   - only then run `check --slug <slug>` (when a repo-local check command applies) and compare it with the step 4 baseline; on `passed: false`, read `$TASK/check.log`.
 
-   **Independent review.** The caller planned the task and is not neutral. If the user asks for an independent review, or the change is risky (security, data, public API), run `second-opinion` with a provider that is neither the worker nor you. Put the bundle in `.delegate-code/<slug>.review/`, next to the worktree and not inside it:
-
-   ```sh
-   R=.delegate-code/<slug>.review && mkdir -p "$R"
-   cp "$TASK/brief.md" "$R/" && cp <worker final message> "$R/final.md"
-   git -C .delegate-code/<slug> add -A && git -C .delegate-code/<slug> diff --cached > "$R/diff.patch"
-   ```
-
-   Ask the reviewer for two separate answers and one line:
+   **Independent review.** The caller planned the task and is not neutral. If the user asks for an independent review, or the change is risky (security, data, public API), run `second-opinion` with a provider that is neither the worker nor you, on the bundle that the runner's `bundle` writes to `.delegate-code/<slug>.review/` (`brief.md`, `final.md`, `diff.patch`), next to the worktree and not inside it. Ask the reviewer for two separate answers and one line:
    - **Brief**: met, not met, or cannot verify from the diff, for each done criterion.
    - **Findings**: Critical, Important or Minor with file and line, numbered across severities. Each Critical and Important finding is backed by a concrete failure case.
    - a `Not checked:` line.
 
-   The runner's `bundle` writes the same three files without staging the worktree, so `git diff` there still shows the worker's changes. Run the review with `second-opinion --mode code-review`, which keeps the reviewer on the diff and the code it touches and tells it not to run tests; keep the runner's default timeout. If a signature or behavior changes, tell the reviewer to inspect connected callers and tests outside `diff.patch`. The reviewer reads them inside the worktree `.delegate-code/<slug>/`, not the main checkout. Before acting on a finding, confirm it in the code or with a failing test. Drop unconfirmed findings or label them unverified. Correct only confirmed Critical and Important findings and unmet criteria. List Minor findings in the report.
+   `bundle` never stages the worktree, so `git diff` there still shows the worker's changes. Run the review with `second-opinion --mode code-review`, which keeps the reviewer on the diff and the code it touches and tells it not to run tests; keep the runner's default timeout. If a signature or behavior changes, tell the reviewer to inspect connected callers and tests outside `diff.patch`. The reviewer reads them inside the worktree `.delegate-code/<slug>/`, not the main checkout. Before acting on a finding, confirm it in the code or with a failing test. Drop unconfirmed findings or label them unverified. Correct only confirmed Critical and Important findings and unmet criteria. List Minor findings in the report.
 
-   **Correction and repeated-failure consult.** Compact what you send. Write `fix.md` (and any diagnostic prompt) as the exact failing assertion or error line, the confirmed findings with file and line, and the unmet done criterion. Leave out full logs, passing output, unconfirmed review prose and earlier diffs. Point to files by path instead of pasting them. If something misses the brief, send one short correction to the same session from inside the worktree. Use the resume command in `references/providers.md` with the same access mode. If the first run used a lower explicit effort and the CLI supports it, you may step up effort one level. After a long first run, `resume --fresh` sends the correction to a new session in the same worktree instead. After the correction, rerun `bundle --since-fingerprint <fingerprint of the reviewed bundle>`; `delta.patch` then holds only what the correction changed. If the worker still fails or repeats the same error, stop and report what is left. When an eligible third CLI (`second-opinion`, installed, not declined, and neither the worker nor you) is available, you may run one bounded read-only diagnostic consult on the brief, diff and error output before stopping. Never start an automatic fix-and-review loop.
+   **Correction and repeated-failure consult.** Compact what you send. Write `fix.md` (and any diagnostic prompt) as the exact failing assertion or error line, the confirmed findings with file and line, and the unmet done criterion. Leave out full logs, passing output, unconfirmed review prose and earlier diffs. Point to files by path instead of pasting them. If something misses the brief, send one short correction with `resume --fix-file "$TASK/fix.md"`, which keeps the session and access mode. If the first run used a lower explicit effort and the CLI supports it, you may step up effort one level with `--effort`. After a long first run, `resume --fresh` sends the correction to a new session in the same worktree instead. The runner allows exactly one correction per delegation and refuses a second `resume` or `resume --fresh` with exit 2. After the correction, rerun `bundle --since-fingerprint <fingerprint of the reviewed bundle>`; `delta.patch` then holds only what the correction changed. If the worker still fails or repeats the same error, stop and report what is left. When an eligible third CLI (`second-opinion`, installed, not declined, and neither the worker nor you) is available, you may run one bounded read-only diagnostic consult on the brief, diff and error output before stopping. Never start an automatic fix-and-review loop.
 
-   **Fingerprint the reviewed state.** After the worker exits and review is done, hash the whole worktree, untracked files included. Staging commits nothing. The runner's `bundle` writes the review bundle above and returns this hash as `fingerprint`:
-
-   ```sh
-   git -C .delegate-code/<slug> add -A && git -C .delegate-code/<slug> write-tree
-   ```
-9. **Report and apply on approval.** Report the worker, access mode, branch, worktree path, worker Status and Outcome, your check result, review findings, and fingerprint. Until the user approves, do not merge, commit, push or remove the worktree.
-   - On approval, rerun the fingerprint command first. If the hash differs, stop, show what changed, and review again before applying. The runner's `apply --expected-fingerprint <hash> --confirm` does this check and the apply below in one call. The runner's `cleanup --confirm` does the removal step.
-   - The worker does not commit, so `git merge delegate-code/<slug>` would bring in nothing. Apply the fingerprinted tree into the main checkout. It does not depend on the worktree index, which the runner's `bundle` leaves unstaged:
-
-     ```sh
-     git -C .delegate-code/<slug> diff --binary HEAD <fingerprint> | git apply
-     ```
+   **Fingerprint the reviewed state.** After the worker exits and review is done, run `bundle`. It hashes the whole worktree, untracked files included, through a temporary index and returns the hash as `fingerprint`. Record it.
+9. **Report and apply on approval.** Report the worker, access mode, branch, worktree path, worker Status and Outcome, the `check` result against the baseline, any check-file edits, review findings, and fingerprint. Until the user approves, do not merge, commit, push or remove the worktree.
+   - On approval, run `apply --expected-fingerprint <hash> --confirm`. It rehashes the worktree, refuses a mismatch without touching the main checkout, and otherwise applies the fingerprinted tree's diff (the worker does not commit, so `git merge` would bring in nothing). On a mismatch, show what changed, rerun `bundle` and review again; never apply by hand.
    - Rerun the brief's check command in the main checkout, because `HEAD` may have moved. If it fails, stop, keep the worktree and branch, and report the failure.
-   - If it passes, run `git worktree remove --force .delegate-code/<slug>`. Remove `.delegate-code/<slug>.run` and any `.delegate-code/<slug>.review/` folder, then run `git branch -D delegate-code/<slug>`. Keep `$TASK` until the user is done with it.
-   - Before creating any dependent worktree from `HEAD`, commit on the target branch (or commit in the worktree and merge). Also commit when the user asks for a commit.
+   - If it passes, run `cleanup --confirm`, which removes the worktree, run note, review folder and branch. Keep `$TASK` until the user is done with it.
+   - Before creating any dependent worktree from `HEAD`, commit on the target branch. Also commit when the user asks for a commit.
 
 ## Boundaries
 
