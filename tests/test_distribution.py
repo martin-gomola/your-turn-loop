@@ -2,6 +2,7 @@ import importlib.util
 import json
 import re
 import shutil
+import subprocess
 import tempfile
 import sys
 import unittest
@@ -79,6 +80,17 @@ class DistributionTests(unittest.TestCase):
     def test_private_content_is_rejected(self):
         private = self.root / "private.txt"
         private.write_text("/" + "Users" + "/example-user/private-file")
+        with self.assertRaisesRegex(ValueError, "private path"):
+            validator.validate(self.root)
+
+    def test_gitignored_files_are_skipped_while_untracked_files_are_scanned(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        (self.root / ".gitignore").write_text("scratch/\n", encoding="utf-8")
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        (scratch / "note.md").write_text("/" + "Users" + "/example-user/local-note")
+        validator.validate(self.root)
+        (self.root / "untracked.md").write_text("/" + "Users" + "/example-user/leak")
         with self.assertRaisesRegex(ValueError, "private path"):
             validator.validate(self.root)
 

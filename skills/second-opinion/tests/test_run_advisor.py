@@ -49,10 +49,9 @@ def test_builds_read_only_provider_commands() -> None:
         "plan",
         "--output-format",
         "json",
-        "Review this",
     ]
     resumed = run_advisor.build_command("claude", "/bin/claude", 600, "Next", "abc-123")
-    assert resumed[-3:] == ["--resume", "abc-123", "Next"]
+    assert resumed[-2:] == ["--resume", "abc-123"]
     with pytest.raises(run_advisor.AdvisorError, match="only for the claude"):
         run_advisor.build_command("gemini", "/bin/agy", 600, "Next", "abc-123")
 
@@ -76,7 +75,7 @@ def test_builds_read_only_provider_commands() -> None:
         "--sandbox",
         "read-only",
         "--ephemeral",
-        "Review this",
+        "-",
     ]
     with pytest.raises(run_advisor.AdvisorError, match="only for the claude"):
         run_advisor.build_command("codex", "/bin/codex", 600, "Next", "abc-123")
@@ -86,6 +85,8 @@ def test_display_command_preserves_attached_gemini_prompt_flag() -> None:
     command = run_advisor.build_command("gemini", "/bin/agy", 600, "Review this")
 
     assert run_advisor._display_command(command).endswith("'-p=<final prompt>'")
+    codex = run_advisor.build_command("codex", "/bin/codex", 600, "Review this")
+    assert run_advisor._display_command(codex).endswith(" -")
 
 
 def test_artifact_path_is_repo_local_and_stable() -> None:
@@ -389,7 +390,6 @@ def test_builds_provider_commands_with_optional_model_and_effort() -> None:
         "sonnet",
         "--effort",
         "high",
-        "Review this",
     ]
 
     gemini = run_advisor.build_command(
@@ -424,7 +424,7 @@ def test_builds_provider_commands_with_optional_model_and_effort() -> None:
         "o3",
         "-c",
         'model_reasoning_effort="high"',
-        "Review this",
+        "-",
     ]
 
 
@@ -467,7 +467,8 @@ def test_main_code_review_mode_sends_focus_and_writes_review_and_raw_log(
     fake_codex = binary_dir / "codex"
     fake_codex.write_text(
         "#!/bin/sh\n"
-        'case "$*" in *"Do not run tests, builds"*) ;; *) exit 4 ;; esac\n'
+        'prompt=$(cat)\n'
+        'case "$prompt" in *"Do not run tests, builds"*) ;; *) exit 4 ;; esac\n'
         'echo "1. Minor: parser.py:3 rename."\n'
         'echo "progress noise" >&2\n',
         encoding="utf-8",
@@ -525,12 +526,20 @@ def test_retry_repeats_prompt_only_when_the_session_is_stateless(
     (binary_dir / binary_name).write_text("#!/bin/sh\n", encoding="utf-8")
     (binary_dir / binary_name).chmod(0o755)
     monkeypatch.setenv("PATH", f"{binary_dir}{os.pathsep}{os.environ['PATH']}")
-    commands: list[list[str]] = []
+    calls: list[tuple[list[str], str | None]] = []
 
-    def fake_run_once(command, repo_root, timeout_seconds, provider=""):
-        commands.append(command)
-        status = first_status if len(commands) == 1 else "ok"
-        return {"status": status, "returncode": 0, "stdout": "Finding: ok.", "stderr": "", "session_id": session_id}
+    def fake_run_once(command, repo_root, timeout_seconds, provider="", prompt_stdin=None):
+        calls.append((command, prompt_stdin))
+        status = first_status if len(calls) == 1 else "ok"
+        return {
+            "status": status,
+            "returncode": 0,
+            "stdout": "Finding: ok.",
+            "stderr": "",
+            "session_id": session_id,
+            "wall_seconds": 0.5,
+            "usage": {},
+        }
 
     monkeypatch.setattr(run_advisor, "run_once", fake_run_once)
     exit_status = run_advisor.main(
@@ -538,8 +547,9 @@ def test_retry_repeats_prompt_only_when_the_session_is_stateless(
          "--prompt-file", str(prompt_file), "--timeout-seconds", "10"]
     )
     assert exit_status == 0 and json.loads(capsys.readouterr().out)["attempts"] == 2
-    retry = commands[1]
-    retry_prompt = retry[-1].removeprefix("-p=")
+    retry, retry_stdin = calls[1]
+    retry_prompt = retry[-1].removeprefix("-p=") if provider == "gemini" else str(retry_stdin)
+    assert (retry_stdin is None) is (provider == "gemini")
     assert retry_prompt.startswith(prefix)
     assert ("Inspect auth.py and return findings." in retry_prompt) is repeats_prompt
     if repeats_prompt:
@@ -547,4 +557,81 @@ def test_retry_repeats_prompt_only_when_the_session_is_stateless(
         assert retry_prompt.endswith("\n\n" + final_prompt)
         assert "--resume" not in retry
     else:
-        assert retry[-3:-1] == ["--resume", session_id] and "\n\n" not in retry_prompt
+        assert retry[-2:] == ["--resume", session_id] and "\n\n" not in retry_prompt
+
+
+def test_metrics_records_wall_seconds_and_sums_claude_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text(".second-opinion/\n", encoding="utf-8")
+    (tmp_path / "task.txt").write_text("Review metrics", encoding="utf-8")
+    (tmp_path / "prompt.txt").write_text("Inspect metrics.py.", encoding="utf-8")
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    counter = tmp_path.parent / f"{tmp_path.name}-metrics-counter"
+    fake_claude = binary_dir / "claude"
+    fake_claude.write_text(
+        "#!/bin/sh\n"
+        'prompt=$(cat)\n'
+        'test -n "$prompt" || exit 9\n'
+        'if [ ! -f "$ASK_FAKE_COUNTER" ]; then\n'
+        '  touch "$ASK_FAKE_COUNTER"\n'
+        '  echo \'{"result": "Shall I proceed?", "session_id": "aaaa1111", "num_turns": 1, '
+        '"total_cost_usd": 0.12, "usage": {"input_tokens": 100, "cache_creation_input_tokens": 50, '
+        '"cache_read_input_tokens": 200, "output_tokens": 20}}\'\n'
+        "else\n"
+        '  echo \'{"result": "Finding: solid.", "session_id": "aaaa1111", "num_turns": 2, '
+        '"total_cost_usd": 0.08, "usage": {"input_tokens": 40, "cache_creation_input_tokens": 0, '
+        '"cache_read_input_tokens": 300, "output_tokens": 30}}\'\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    fake_claude.chmod(0o755)
+    monkeypatch.setenv("ASK_FAKE_COUNTER", str(counter))
+    monkeypatch.setenv("PATH", f"{binary_dir}{os.pathsep}{os.environ['PATH']}")
+
+    code = run_advisor.main(
+        ["--provider", "claude", "--repo-root", str(tmp_path), "--task-file", str(tmp_path / "task.txt"),
+         "--prompt-file", str(tmp_path / "prompt.txt"), "--timeout-seconds", "10"]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    metrics = payload["metrics"]
+    assert isinstance(metrics["wall_seconds"], float) and metrics["wall_seconds"] >= 0.0
+    assert metrics["turns"] == 3
+    assert metrics["cost_usd"] == 0.2
+    assert metrics["input_tokens"] == 140
+    assert metrics["cache_write_tokens"] == 50
+    assert metrics["cache_read_tokens"] == 500
+    assert metrics["output_tokens"] == 50
+    review = Path(payload["artifact"]).read_text(encoding="utf-8")
+    assert f"Wall seconds: `{metrics['wall_seconds']}`" in review
+    assert "Turns: `3`" in review and "Tokens: `740`" in review and "Cost (USD): `0.2`" in review
+
+
+def test_codex_metrics_reports_wall_seconds_and_null_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text(".second-opinion/\n", encoding="utf-8")
+    (tmp_path / "task.txt").write_text("Review codex metrics", encoding="utf-8")
+    (tmp_path / "prompt.txt").write_text("Check file.py", encoding="utf-8")
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    fake_codex = binary_dir / "codex"
+    fake_codex.write_text('#!/bin/sh\ncat >/dev/null\necho "Finding: none."\n', encoding="utf-8")
+    fake_codex.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{binary_dir}{os.pathsep}{os.environ['PATH']}")
+
+    code = run_advisor.main(
+        ["--provider", "codex", "--repo-root", str(tmp_path), "--task-file", str(tmp_path / "task.txt"),
+         "--prompt-file", str(tmp_path / "prompt.txt"), "--timeout-seconds", "10"]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    metrics = payload["metrics"]
+    assert isinstance(metrics["wall_seconds"], float) and metrics["wall_seconds"] >= 0.0
+    assert all(metrics[k] is None for k in run_advisor.METRIC_FIELDS)
+    review = Path(payload["artifact"]).read_text(encoding="utf-8")
+    assert "Wall seconds:" in review and "Cost (USD):" not in review and "Tokens:" not in review

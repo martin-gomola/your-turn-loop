@@ -8,7 +8,8 @@ Load this reference when inspecting provider CLI flags, recovery behavior, or th
 
 ```bash
 claude -p --permission-mode plan --output-format json \
-  [--model <model>] [--effort <level>] [--resume <session_id>] "<final prompt>"
+  [--model <model>] [--effort <level>] [--resume <session_id>]
+# prompt piped on stdin
 ```
 
 ```bash
@@ -18,7 +19,8 @@ agy --mode plan --sandbox --print-timeout 600s \
 
 ```bash
 codex exec --sandbox read-only --ephemeral \
-  [--model <model>] [-c model_reasoning_effort="<level>"] "<final prompt>"
+  [--model <model>] [-c model_reasoning_effort="<level>"] -
+# prompt piped on stdin
 ```
 
 Never replace the runner with `eval`, interpolate the prompt into a shell program, enable dangerous permission bypasses, or allow the advisor to write to the workspace. Remove only the temporary task and prompt files after the runner exits.
@@ -72,7 +74,7 @@ done
 The review (`.md`, `artifact` in the JSON reply) contains:
 
 1. Original user task
-2. Provider, classified status, attempt count, final exit status, session id and the raw log's name
+2. Provider, classified status, attempt count, final exit status, wall seconds, any CLI-reported usage (`turns`, `tokens`, `cost_usd`), session id and the raw log's name
 3. Action item
 4. The final attempt's stdout verbatim, fenced
 

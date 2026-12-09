@@ -5,6 +5,7 @@ import hashlib
 import itertools
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -96,6 +97,35 @@ def validate_skill(folder: Path) -> dict:
     return metadata
 
 
+SKIP_DIRS = {
+    ".git",
+    "__pycache__",
+    "tmp",
+    "dist",
+    ".venv",
+    ".pytest_cache",
+    ".code-review-graph",
+    ".second-opinion",
+    ".delegate-code",
+}
+
+
+def _git_ignored_paths(root: Path, rel_paths: list[Path]) -> set[Path]:
+    """Return untracked paths ignored by Git (tracked files are never skipped)."""
+    if not rel_paths or not (root / ".git").exists():
+        return set()
+    payload = b"\0".join(str(p).encode("utf-8") for p in rel_paths) + b"\0"
+    result = subprocess.run(
+        ["git", "-C", str(root), "check-ignore", "--stdin", "-z"],
+        input=payload,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode not in (0, 1):
+        return set()
+    return {Path(raw.decode("utf-8", errors="replace")) for raw in result.stdout.split(b"\0") if raw}
+
+
 def validate(root: Path = ROOT) -> None:
     skills = {folder.name: validate_skill(folder) for folder in sorted((root / "skills").iterdir()) if folder.is_dir()}
     catalog = json.loads((root / 'site/catalog.json').read_text())
@@ -108,12 +138,19 @@ def validate(root: Path = ROOT) -> None:
             raise ValueError('installer references an invalid skill')
         if skill.get('version') != skills[skill['id']]['metadata']['version']:
             raise ValueError('installer and skill versions differ')
-    for path in root.rglob("*"):
-        if not path.is_file() or any(part in {".git", "__pycache__", "tmp", "dist", ".venv", ".pytest_cache", ".code-review-graph", ".second-opinion", ".delegate-code"} for part in path.relative_to(root).parts):
+    candidates = [
+        path.relative_to(root)
+        for path in root.rglob("*")
+        if path.is_file() and not any(part in SKIP_DIRS for part in path.relative_to(root).parts)
+    ]
+    ignored = _git_ignored_paths(root, candidates)
+    for rel in candidates:
+        if rel in ignored:
             continue
+        path = root / rel
         text = path.read_text(errors="replace")
         if re.search(r"/(?:Users|home)/[A-Za-z0-9_.-]+/|\bgh[pousr]_[A-Za-z0-9]{20,}|\bsk-[A-Za-z0-9]{20,}", text):
-            raise ValueError(f"private path or token in {path.relative_to(root)}")
+            raise ValueError(f"private path or token in {rel}")
         if path.name == ".env" or path.suffix == ".env":
             raise ValueError("environment files must not be packaged")
 

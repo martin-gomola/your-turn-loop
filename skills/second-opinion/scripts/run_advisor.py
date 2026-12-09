@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -12,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -108,6 +110,7 @@ def build_command(
 ) -> list[str]:
     if provider == "claude":
         # The session is saved so a later call can continue it with --resume <session_id>.
+        # Prompt goes on stdin to avoid argv size limits and process-list exposure.
         return [
             binary,
             "-p",
@@ -118,7 +121,6 @@ def build_command(
             *(["--model", model] if model else []),
             *(["--effort", effort] if effort else []),
             *(["--resume", resume] if resume else []),
-            prompt,
         ]
     if resume:
         raise AdvisorError("--resume is supported only for the claude provider")
@@ -138,6 +140,7 @@ def build_command(
         ]
     if provider == "codex":
         # Plain-text mode prints only the final message on stdout; progress goes to stderr.
+        # `-` reads the prompt from stdin.
         return [
             binary,
             "exec",
@@ -146,7 +149,7 @@ def build_command(
             "--ephemeral",
             *(["--model", model] if model else []),
             *(["-c", f'model_reasoning_effort="{effort}"'] if effort else []),
-            prompt,
+            "-",
         ]
     raise AdvisorError(f"unsupported provider: {provider}")
 
@@ -200,34 +203,75 @@ def _text(value: str | bytes | None) -> str:
     return value
 
 
-def parse_claude_json(stdout: str) -> tuple[str, str | None, bool, bool]:
-    """Return (answer text, session id, is_error, refused) from `claude -p --output-format json`; raw stdout if not JSON."""
+METRIC_FIELDS = (
+    "turns",
+    "cost_usd",
+    "input_tokens",
+    "cache_write_tokens",
+    "cache_read_tokens",
+    "output_tokens",
+)
+
+
+def _number(value: object, kind: type[int] | type[float]) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    if kind is int:
+        if isinstance(value, float) and not value.is_integer():
+            return None
+        return int(value) if value <= 10**12 else None
+    return float(value)
+
+
+def parse_claude_json(stdout: str) -> tuple[str, str | None, bool, bool, dict[str, int | float | None]]:
+    """Return (answer text, session id, is_error, refused, usage metrics) from `claude -p --output-format json`."""
+    empty_usage: dict[str, int | float | None] = {key: None for key in METRIC_FIELDS}
     try:
         data = json.loads(stdout)
     except ValueError:
-        return stdout, None, False, False
+        return stdout, None, False, False, empty_usage
     if not isinstance(data, dict):
-        return stdout, None, False, False
+        return stdout, None, False, False, empty_usage
     refused = data.get("stop_reason") == "refusal" or data.get("subtype") == "refusal"
-    return str(data.get("result") or ""), data.get("session_id"), data.get("is_error") is True, refused
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    turns = data.get("num_turns", usage.get("num_turns", usage.get("turns")))
+    cost = data.get("total_cost_usd", usage.get("total_cost_usd", usage.get("cost_usd")))
+    parsed_usage: dict[str, int | float | None] = {
+        "turns": _number(turns, int),
+        "cost_usd": _number(cost, float),
+        "input_tokens": _number(usage.get("input_tokens"), int),
+        "cache_write_tokens": _number(usage.get("cache_creation_input_tokens"), int),
+        "cache_read_tokens": _number(
+            usage.get("cache_read_input_tokens", usage.get("cached_input_tokens")), int
+        ),
+        "output_tokens": _number(usage.get("output_tokens"), int),
+    }
+    return str(data.get("result") or ""), data.get("session_id"), data.get("is_error") is True, refused, parsed_usage
 
 
 def run_once(
-    command: list[str], repo_root: Path, timeout_seconds: int, provider: str = ""
+    command: list[str],
+    repo_root: Path,
+    timeout_seconds: int,
+    provider: str = "",
+    prompt_stdin: str | None = None,
 ) -> dict[str, object]:
-    # Own process group and no stdin: a timeout kills the CLI and every child it
+    # Own process group and bounded stdin: a timeout kills the CLI and every child it
     # started, and the CLI can never block waiting for terminal input.
+    started_at = time.monotonic()
     process = subprocess.Popen(
         command,
         cwd=repo_root,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if prompt_stdin is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
     )
     try:
-        stdout, stderr = process.communicate(timeout=timeout_seconds)
+        stdout, stderr = process.communicate(input=prompt_stdin, timeout=timeout_seconds)
         timed_out = False
         returncode = process.returncode
     except subprocess.TimeoutExpired:
@@ -239,10 +283,12 @@ def run_once(
         stdout, stderr = _text(stdout), _text(stderr)
         timed_out = True
         returncode = 124
+    wall_seconds = round(time.monotonic() - started_at, 1)
     session_id = None
     is_error = refused = False
+    usage: dict[str, int | float | None] = {key: None for key in METRIC_FIELDS}
     if provider == "claude":
-        stdout, session_id, is_error, refused = parse_claude_json(stdout)
+        stdout, session_id, is_error, refused, usage = parse_claude_json(stdout)
     status = classify_result(returncode, stdout, stderr, timed_out)
     if refused and status != "timeout":
         status = "refusal"
@@ -254,7 +300,30 @@ def run_once(
         "stdout": stdout,
         "stderr": stderr,
         "session_id": session_id,
+        "wall_seconds": wall_seconds,
+        "usage": usage,
     }
+
+
+def aggregate_metrics(attempts: list[dict[str, object]]) -> dict[str, int | float | None]:
+    """Sum wall time and any CLI-reported usage across attempts; keep missing fields null."""
+    metrics: dict[str, int | float | None] = {
+        "wall_seconds": round(sum(float(a.get("wall_seconds") or 0.0) for a in attempts), 1)
+    }
+    for key in METRIC_FIELDS:
+        values = [
+            usage[key]
+            for attempt in attempts
+            for usage in (attempt.get("usage"),)
+            if isinstance(usage, dict) and usage.get(key) is not None
+        ]
+        if not values:
+            metrics[key] = None
+        elif key == "cost_usd":
+            metrics[key] = round(sum(float(v) for v in values), 6)
+        else:
+            metrics[key] = sum(int(v) for v in values)
+    return metrics
 
 
 def raw_log_path(artifact: Path) -> Path:
@@ -270,10 +339,9 @@ def _unique_artifact(candidate: Path) -> Path:
 
 
 def _display_command(command: list[str]) -> str:
-    prompt_arg = (
-        "-p=<final prompt>" if command[-1].startswith("-p=") else "<final prompt>"
-    )
-    return shlex.join([*command[:-1], prompt_arg])
+    if command and command[-1].startswith("-p="):
+        return shlex.join([*command[:-1], "-p=<final prompt>"])
+    return shlex.join(command)
 
 
 def write_artifact(
@@ -283,12 +351,19 @@ def write_artifact(
     prompt: str,
     command: list[str],
     attempts: list[dict[str, object]],
+    metrics: dict[str, int | float | None] | None = None,
 ) -> tuple[Path, Path]:
     """Write the readable review (.md) and the raw prompt, command and attempt output (.log) beside it."""
     path = _unique_artifact(candidate)
     log_path = raw_log_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     final = attempts[-1]
+    summary_metrics = metrics if metrics is not None else aggregate_metrics(attempts)
+    token_parts = [
+        summary_metrics[key]
+        for key in ("input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens")
+        if summary_metrics.get(key) is not None
+    ]
     action = {
         "ok": "Verify material advisor claims before acting on them.",
         "timeout": "Review partial output or rerun explicitly with a larger timeout.",
@@ -319,6 +394,10 @@ def write_artifact(
         f"Status: `{final['status']}`",
         f"Attempts: `{len(attempts)}`",
         f"Final exit status: `{final['returncode']}`",
+        f"Wall seconds: `{summary_metrics['wall_seconds']}`",
+        *([f"Turns: `{summary_metrics['turns']}`"] if summary_metrics.get("turns") is not None else []),
+        *([f"Tokens: `{sum(int(v) for v in token_parts)}`"] if token_parts else []),
+        *([f"Cost (USD): `{summary_metrics['cost_usd']}`"] if summary_metrics.get("cost_usd") is not None else []),
         *([f"Session: `{final['session_id']}`"] if final.get("session_id") else []),
         f"Raw log: `{log_path.name}`",
         "",
@@ -428,7 +507,10 @@ def main(argv: list[str] | None = None) -> int:
             args.model,
             args.effort,
         )
-        attempts = [run_once(command, repo_root, args.timeout_seconds, args.provider)]
+        prompt_stdin = None if args.provider == "gemini" else final_prompt
+        attempts = [
+            run_once(command, repo_root, args.timeout_seconds, args.provider, prompt_stdin)
+        ]
         # A retry continues the same conversation, so the caller ends up with one session id.
         session = attempts[-1]["session_id"] or args.resume
         # A resumed Claude session already holds the original prompt; stateless retries need it again.
@@ -447,7 +529,10 @@ def main(argv: list[str] | None = None) -> int:
                 args.model,
                 args.effort,
             )
-            attempts.append(run_once(command, repo_root, args.timeout_seconds, args.provider))
+            retry_stdin = None if args.provider == "gemini" else retry_prompt
+            attempts.append(
+                run_once(command, repo_root, args.timeout_seconds, args.provider, retry_stdin)
+            )
         elif attempts[-1]["status"] == "permission":
             retry_prompt = (
                 "Permission recovery: return the completed read-only review now without running "
@@ -465,10 +550,14 @@ def main(argv: list[str] | None = None) -> int:
                 args.model,
                 args.effort,
             )
-            attempts.append(run_once(command, repo_root, args.timeout_seconds, args.provider))
+            retry_stdin = None if args.provider == "gemini" else retry_prompt
+            attempts.append(
+                run_once(command, repo_root, args.timeout_seconds, args.provider, retry_stdin)
+            )
 
+        metrics = aggregate_metrics(attempts)
         path, log_path = write_artifact(
-            candidate, task, args.provider, final_prompt, command, attempts
+            candidate, task, args.provider, final_prompt, command, attempts, metrics
         )
         final = attempts[-1]
         print(
@@ -481,8 +570,10 @@ def main(argv: list[str] | None = None) -> int:
                     "attempts": len(attempts),
                     "exit_status": final["returncode"],
                     "session_id": final["session_id"] or session,
+                    "metrics": metrics,
                 },
                 sort_keys=True,
+                allow_nan=False,
             )
         )
         return STATUS_EXIT_CODES[str(final["status"])]
