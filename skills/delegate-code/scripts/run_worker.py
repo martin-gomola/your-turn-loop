@@ -734,13 +734,17 @@ def cmd_check(args: argparse.Namespace) -> dict[str, object]:
         note.update(pid=str(os.getpid()), status="checking")
         write_note(layout, note)
 
-    check = None
+    check, log_bytes = None, b""
     try:
         prepare_output(log_path)
         exit_code, timed_out = run_watched(
             ["/bin/sh", "-c", command], layout.worktree, None, log_path, None, args.timeout_seconds
         )
         check = {"passed": exit_code == 0 and not timed_out, "exit_code": exit_code, "timed_out": timed_out}
+        if not check["passed"]:
+            # Read before the reservation drops, so a concurrent check cannot replace the log first.
+            # Bytes, not read_text: universal newlines would split `\r` overwrites and shift line numbers.
+            log_bytes = log_path.read_bytes() if log_path.is_file() else b""
     finally:
         with delegation_lock(layout):
             note.update(pid="", status=prev_status)
@@ -750,7 +754,157 @@ def cmd_check(args: argparse.Namespace) -> dict[str, object]:
                 note.pop("last_check", None)
             write_note(layout, note)
     status = "ok" if check["passed"] else "timeout" if check["timed_out"] else "failed"
-    return {"status": status, "slug": layout.slug, "check": {"command": command, **check, "log_path": str(log_path)}}
+    result = {"command": command, **check, "log_path": str(log_path)}
+    if not check["passed"]:
+        result["failure_excerpt"] = distill_log(log_bytes.decode("utf-8", errors="replace"), str(log_path))
+    return {"status": status, "slug": layout.slug, "check": result}
+
+
+# Check-log distiller: a bounded excerpt of a failed check, pointing at exact lines of the untouched log.
+ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+ZERO_RESULT = re.compile(r"\b0 (?:errors?|failed|failures?)\b|\b(?:errors?|failed|failures?):\s*0\b", re.I)
+ERROR_LINE = re.compile(
+    r"\b(?:errors?|failed|failures?|fail|fatal|panic(?:ked)?|assert\w*|exceptions?|traceback)\b|^E\s|[✕✗×]", re.I
+)
+ERROR_NAME = re.compile(r"\w(?:Error|Exception)\b")
+TEST_HEADER = re.compile(r"^_{3,} .+ _{3,}$|^\s*●|^-{4} .+ -{4}$|^\s*FAIL(?:ED)?\b")
+# Jest, Vitest and Node assertion values and stack frames such as `at fn (src/a.test.js:5:23)`.
+JS_ASSERTION = re.compile(r"^\s*(?:Expected|Received|Actual)\b[^:]*:|^\s*expect\(|^\s+at .*:\d+:\d+\)?\s*$")
+SUMMARY_LINE = re.compile(
+    r"^=+ .* =+$|^\s*(?:Tests|Test Suites|Snapshots|Time):|^test result:|\b\d+ (?:passed|failed|errors?|failures?)\b"
+    r"|^Found \d+ errors?",
+    re.I,
+)
+TRACEBACK_START = "Traceback (most recent call last):"
+TRACEBACK_CHAIN = ("During handling of the above exception", "The above exception was the direct cause")
+WARNING_LINE = re.compile(r"warn", re.I)
+EXCERPT_PASS_LINES, EXCERPT_PASS_CHARS = 80, 4000
+EXCERPT_MAX_LINES, EXCERPT_MAX_CHARS = 100, 8000
+EXCERPT_CONTEXT, EXCERPT_LINE_CHARS, EXCERPT_HEAD, EXCERPT_TAIL = 2, 400, 20, 40
+
+
+def normalize_log(text: str) -> list[str]:
+    """Lines without ANSI codes, each reduced to its last `\\r` overwrite; numbering matches the file."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [ANSI.sub("", line).rstrip("\r").rsplit("\r", 1)[-1] for line in lines]
+
+
+def traceback_spans(lines: list[str]) -> set[int]:
+    """Every line of each Python traceback, chained ones and the blank lines joining them included."""
+    keep, i, n = set(), 0, len(lines)
+    while i < n:
+        if not lines[i].lstrip().startswith(TRACEBACK_START):
+            i += 1
+            continue
+        start = i
+        i += 1
+        while i < n:
+            stripped = lines[i].strip()
+            if stripped.startswith((TRACEBACK_START, *TRACEBACK_CHAIN)) or (stripped and lines[i][:1] in " \t"):
+                i += 1
+                continue
+            i += bool(stripped)  # the exception line closes this traceback ...
+            j = i
+            while j < n and not lines[j].strip():
+                j += 1
+            if j < n and lines[j].strip().startswith((TRACEBACK_START, *TRACEBACK_CHAIN)):
+                i = j  # ... unless blank lines lead to a chained one
+                continue
+            break
+        keep.update(range(start, i))
+    return keep
+
+
+def warning_key(line: str) -> str:
+    cut = min((i for i in (line.find(":"), line.find("=")) if i >= 0), default=-1)
+    return line[cut + 1:].strip()
+
+
+def render_excerpt(lines: list[str], keep: list[int]) -> list[tuple[int, int, str | None]]:
+    """(first, last, text) entries; text None is an omitted span of 0-indexed lines first..last."""
+    entries: list[tuple[int, int, str | None]] = []
+    previous = -1
+    for index in keep + [len(lines)]:
+        if index > previous + 1:
+            entries.append((previous + 1, index - 1, None))
+        if index < len(lines):
+            line = lines[index]
+            entries.append((index, index, line if len(line) <= EXCERPT_LINE_CHARS else line[:EXCERPT_LINE_CHARS] + " [...]"))
+        previous = index
+    return entries
+
+
+def entry_text(entry: tuple[int, int, str | None], log_path: str) -> str:
+    first, last, text = entry
+    if text is not None:
+        return text
+    return f"[{last - first + 1} lines omitted; read {log_path}:L{first + 1}-L{last + 1}]"
+
+
+def cap_entries(entries: list[tuple[int, int, str | None]], log_path: str) -> list[tuple[int, int, str | None]]:
+    """Head and tail entries within the excerpt caps, the middle folded into one pointer."""
+    def size(chosen: list) -> tuple[int, int]:
+        return len(chosen), sum(len(entry_text(e, log_path)) + 1 for e in chosen)
+
+    lines, chars = size(entries)
+    if lines <= EXCERPT_MAX_LINES and chars <= EXCERPT_MAX_CHARS:
+        return entries
+    # Room for the middle pointer at its widest: every count and line number as long as the last line's.
+    last_line = entries[-1][1] + 1
+    reserve = len(entry_text((last_line - 1, last_line - 1, None), log_path)) + len(str(last_line))
+    head, tail, used_lines, used_chars = 0, 0, 1, reserve
+    while head + tail < len(entries):
+        entry = entries[-1 - tail] if tail <= head else entries[head]
+        cost = len(entry_text(entry, log_path)) + 1
+        if used_lines + 1 > EXCERPT_MAX_LINES or used_chars + cost > EXCERPT_MAX_CHARS:
+            break
+        used_lines, used_chars = used_lines + 1, used_chars + cost
+        if tail <= head:
+            tail += 1
+        else:
+            head += 1
+    first_part, last_part = entries[:head], entries[len(entries) - tail:]
+    first = entries[head][0]
+    last = entries[len(entries) - tail - 1][1]
+    if first_part and first_part[-1][2] is None:
+        first = first_part.pop()[0]
+    if last_part and last_part[0][2] is None:
+        last = last_part.pop(0)[1]
+    return first_part + [(first, last, None)] + last_part
+
+
+def distill_log(text: str, log_path: str) -> str:
+    """A bounded excerpt of a failed check log; the log itself is never changed."""
+    lines = normalize_log(text)
+    normalized = "\n".join(lines)
+    fits = len(lines) <= EXCERPT_MAX_LINES and len(normalized) <= EXCERPT_MAX_CHARS
+    if fits and (len(lines) <= EXCERPT_PASS_LINES or len(normalized) <= EXCERPT_PASS_CHARS):
+        return normalized
+    anchors, keep, repeats, seen_warnings = set(), set(), set(), set()
+    for index, line in enumerate(lines):
+        scrubbed = ZERO_RESULT.sub("", line)
+        if (ERROR_LINE.search(scrubbed) or ERROR_NAME.search(scrubbed) or TEST_HEADER.search(line)
+                or JS_ASSERTION.search(line)):
+            anchors.add(index)
+        elif WARNING_LINE.search(line):
+            # ponytail: exact-suffix dedupe only; near-duplicate warnings stay, erring toward detail
+            key = warning_key(line)
+            (repeats if key in seen_warnings else keep).add(index)
+            seen_warnings.add(key)
+        elif SUMMARY_LINE.search(scrubbed):
+            keep.add(index)
+    anchors |= traceback_spans(lines)
+    if anchors:
+        for index in anchors:
+            keep.update(range(max(0, index - EXCERPT_CONTEXT), min(len(lines), index + EXCERPT_CONTEXT + 1)))
+        keep -= repeats - anchors  # a repeated warning run folds into one pointer with its line count
+    else:
+        keep = set(range(min(EXCERPT_HEAD, len(lines)))) | set(range(max(0, len(lines) - EXCERPT_TAIL), len(lines)))
+    entries = cap_entries(render_excerpt(lines, sorted(keep)), log_path)
+    excerpt = "\n".join(entry_text(entry, log_path) for entry in entries)
+    return normalized if fits and len(excerpt) >= len(normalized) else excerpt
 
 
 def read_input(path: Path, label: str) -> str:
@@ -947,15 +1101,70 @@ def claude_event_summary(event: dict) -> str:
     return str(event.get("subtype") or "")
 
 
-def stream_progress(worker: str, events_path: Path) -> tuple[int, dict[str, str] | None]:
+MUTATING_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+PAGINATION_PIPE = re.compile(r"\s*\|\s*(?:head|tail)\s+(?:-n\s*\d+|-\d+)\s*(?=['\"]?\s*$)")
+BARE_INTEGER = re.compile(r"(?<![\w./])\d+(?![\w./])")  # counts and flags, never path segments
+LOOP_MIN_COUNT = 3
+
+
+def canonical_shell(command: str) -> str:
+    """A shell command without trailing head/tail pagination and with bare integers collapsed."""
+    previous = None
+    while previous != command:
+        previous, command = command, PAGINATION_PIPE.sub("", command)
+    return BARE_INTEGER.sub("N", command.strip())
+
+
+def tool_call_key(name: str, tool_input: dict) -> tuple[tuple, str]:
+    """(canonical key, sample) of one tool call, for counting repeats."""
+    if name == "Bash":
+        command = str(tool_input.get("command") or "")
+        return (name, canonical_shell(command)), command
+    if name in ("Grep", "Glob"):
+        pattern, path = str(tool_input.get("pattern") or ""), str(tool_input.get("path") or "")
+        return (name, pattern, path), f"{pattern} in {path}" if path else pattern
+    if name == "Read":
+        path = str(tool_input.get("file_path") or "")
+        return (name, path), path
+    return (name, json.dumps(tool_input, sort_keys=True)), json.dumps(tool_input, sort_keys=True)
+
+
+class LoopCounter:
+    """Repeats of one canonical tool call since the last file change; an edit-test-fix cycle never counts."""
+
+    def __init__(self) -> None:
+        self.active: dict[tuple, int] = {}
+        self.samples: dict[tuple, str] = {}  # the first call of each key in the current streak
+        self.found: dict[tuple, tuple[str, str, int]] = {}
+
+    def mutation(self) -> None:
+        self.active.clear()
+        self.samples.clear()
+
+    def call(self, tool: str, key: tuple, sample: str) -> None:
+        count = self.active.get(key, 0) + 1
+        self.active[key] = count
+        self.samples.setdefault(key, sample[:160])
+        if count >= LOOP_MIN_COUNT and count > self.found.get(key, ("", "", 0))[2]:
+            self.found[key] = (tool, self.samples[key], count)
+
+    def report(self) -> list[dict[str, object]]:
+        rows = sorted(self.found.values(), key=lambda row: (-row[2], row[0], row[1]))
+        return [{"tool": tool, "sample": sample, "count": count} for tool, sample, count in rows]
+
+
+def stream_progress(
+    worker: str, events_path: Path, loops: list[dict[str, object]] | None = None
+) -> tuple[int, dict[str, str] | None]:
     """Steps so far and the latest summarized event of a Codex or Claude stream.
 
     A step is a Codex `item.completed` event or one Claude assistant message. Only lines that can
     be such events are parsed, so a long tool_result line neither costs a parse nor hides the
-    event before it.
+    event before it. A `loops` list, when given, receives repeated tool calls observed in the same pass.
     """
     marker = b'"assistant"' if worker == "claude" else b'"item.'
     steps, messages, last = 0, set(), None
+    counter, tool_ids = LoopCounter(), set()
     try:
         handle = open(events_path, "rb")
     except FileNotFoundError:
@@ -980,13 +1189,35 @@ def stream_progress(worker: str, events_path: Path) -> tuple[int, dict[str, str]
                     if message_id:
                         messages.add(message_id)
                 summary = claude_event_summary(event)
+                content = message.get("content") if isinstance(message.get("content"), list) else []
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "tool_use":
+                        continue
+                    block_id = block.get("id")
+                    if block_id:
+                        if block_id in tool_ids:
+                            continue  # the same block streamed again
+                        tool_ids.add(block_id)
+                    name = str(block.get("name") or "tool")
+                    if name in MUTATING_TOOLS:
+                        counter.mutation()
+                    else:
+                        tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+                        counter.call(name, *tool_call_key(name, tool_input))
             elif worker == "codex" and isinstance(kind, str) and kind.startswith("item."):
                 steps += kind == "item.completed"
                 summary = codex_event_summary(event)
+                item = event.get("item") if isinstance(event.get("item"), dict) else {}
+                if item.get("type") == "file_change":
+                    counter.mutation()
+                elif kind == "item.completed" and isinstance(item.get("command"), str):
+                    counter.call("command", ("command", canonical_shell(item["command"])), item["command"])
             else:
                 continue
             if summary:
                 last = {"type": str(kind), "summary": summary}
+    if loops is not None:
+        loops.extend(counter.report())
     return steps, last
 
 
@@ -1042,7 +1273,10 @@ def inspect(layout: Layout) -> dict[str, object]:
             final = final_message_path(worker, task)
             has_final = final.is_file() and final.stat().st_size > 0
             if worker in ("codex", "claude"):
-                entry["steps"], entry["last_event"] = stream_progress(worker, task_file(task, "events.jsonl"))
+                loops: list[dict[str, object]] = []
+                entry["steps"], entry["last_event"] = stream_progress(worker, task_file(task, "events.jsonl"), loops)
+                if loops:
+                    entry["loops"] = loops
         except (RunnerError, OSError):
             pass
     timeout = int(note["timeout_seconds"]) if whole(note.get("timeout_seconds", "")) else DEFAULT_TIMEOUT_SECONDS
@@ -1102,6 +1336,38 @@ def tree_files(layout: Layout, tree: str) -> list[str]:
     return [line for line in git(layout.worktree, "diff", "--name-only", "HEAD", tree).stdout.splitlines() if line]
 
 
+def diff_stats(layout: Layout, tree: str) -> dict[str, object]:
+    """Per-file line counts of the bundled diff; binary files have no line counts."""
+    # Bytes: text mode would turn `\r` in a path into `\n` and fail on non-UTF-8 names.
+    # Default rename detection, as tree_patch and tree_files use.
+    fields = iter(git(layout.worktree, "diff", "--numstat", "-z", "HEAD", tree, text=False).stdout.split(b"\0"))
+    files = []
+    for record in fields:
+        if not record:
+            continue
+        added, deleted, path = record.decode("utf-8", errors="replace").split("\t", 2)
+        if not path:  # a rename: `added\tdeleted\t\0old\0new\0`, reported under the new path
+            next(fields)
+            path = next(fields).decode("utf-8", errors="replace")
+        binary = added == "-" and deleted == "-"
+        files.append({
+            "path": path,
+            "insertions": None if binary else int(added),
+            "deletions": None if binary else int(deleted),
+            "binary": binary,
+        })
+    files.sort(key=lambda entry: entry["path"])
+    return {
+        "files": files,
+        "totals": {
+            "files": len(files),
+            "insertions": sum(entry["insertions"] or 0 for entry in files),
+            "deletions": sum(entry["deletions"] or 0 for entry in files),
+            "binary_files": sum(entry["binary"] for entry in files),
+        },
+    }
+
+
 def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
     repo = require_repo_root(args.repo_root)
     layout = Layout(repo, args.slug)
@@ -1122,13 +1388,17 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
         raise RunnerError(f"review path is not a plain directory: {layout.review}")
     layout.review.mkdir(exist_ok=True)
     review = inside(layout.review, layout.base)
-    atomic_write(review, "brief.md", brief)
-    atomic_write(review, "final.md", str(read_result(note["worker"], task)["message"]))
-    atomic_write(review, "diff.patch", diff)
+    written = [
+        atomic_write(review, "brief.md", brief),
+        atomic_write(review, "final.md", str(read_result(note["worker"], task)["message"])),
+        atomic_write(review, "diff.patch", diff),
+    ]
     delta: dict[str, object] = {}
     if since:
         # Only what the correction changed, for a bounded review of the delta.
-        atomic_write(review, "delta.patch", git(layout.worktree, "diff", "--binary", since, tree, text=False).stdout)
+        written.append(
+            atomic_write(review, "delta.patch", git(layout.worktree, "diff", "--binary", since, tree, text=False).stdout)
+        )
         changed = git(layout.worktree, "diff", "--name-only", since, tree).stdout.splitlines()
         delta = {"delta_files": [line for line in changed if line]}
     else:
@@ -1140,6 +1410,8 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
         "fingerprint": tree,
         "review_dir": str(review),
         "changed_files": tree_files(layout, tree),
+        "diff_stats": diff_stats(layout, tree),
+        "bundle_bytes": {path.name: path.stat().st_size for path in written},
         "main_checkout_dirty": dirty,
         **delta,
     }

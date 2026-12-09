@@ -490,3 +490,61 @@ def test_main_code_review_mode_sends_focus_and_writes_review_and_raw_log(
     # A leftover raw log alone still claims its name, so the pair never mixes runs.
     (tmp_path / ".second-opinion" / "x.log").write_text("old", encoding="utf-8")
     assert run_advisor._unique_artifact(tmp_path / ".second-opinion" / "x.md").name == "x-2.md"
+
+
+@pytest.mark.parametrize(
+    ("provider", "first_status", "session_id", "binary_name", "prefix", "repeats_prompt"),
+    [
+        ("claude", "protocol", "aaaa1111", "claude", "Protocol correction:", False),
+        ("claude", "permission", "aaaa1111", "claude", "Permission recovery:", False),
+        ("claude", "protocol", None, "claude", "Protocol correction:", True),
+        ("codex", "protocol", None, "codex", "Protocol correction:", True),
+        ("gemini", "protocol", None, "agy", "Protocol correction:", True),
+        ("gemini", "permission", None, "agy", "Permission recovery:", True),
+    ],
+)
+def test_retry_repeats_prompt_only_when_the_session_is_stateless(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    provider: str,
+    first_status: str,
+    session_id: str | None,
+    binary_name: str,
+    prefix: str,
+    repeats_prompt: bool,
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text(".second-opinion/\n", encoding="utf-8")
+    task_file = tmp_path / "task.txt"
+    prompt_file = tmp_path / "prompt.txt"
+    task_file.write_text("Review auth flow", encoding="utf-8")
+    prompt_file.write_text("Inspect auth.py and return findings.", encoding="utf-8")
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    (binary_dir / binary_name).write_text("#!/bin/sh\n", encoding="utf-8")
+    (binary_dir / binary_name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{binary_dir}{os.pathsep}{os.environ['PATH']}")
+    commands: list[list[str]] = []
+
+    def fake_run_once(command, repo_root, timeout_seconds, provider=""):
+        commands.append(command)
+        status = first_status if len(commands) == 1 else "ok"
+        return {"status": status, "returncode": 0, "stdout": "Finding: ok.", "stderr": "", "session_id": session_id}
+
+    monkeypatch.setattr(run_advisor, "run_once", fake_run_once)
+    exit_status = run_advisor.main(
+        ["--provider", provider, "--repo-root", str(tmp_path), "--task-file", str(task_file),
+         "--prompt-file", str(prompt_file), "--timeout-seconds", "10"]
+    )
+    assert exit_status == 0 and json.loads(capsys.readouterr().out)["attempts"] == 2
+    retry = commands[1]
+    retry_prompt = retry[-1].removeprefix("-p=")
+    assert retry_prompt.startswith(prefix)
+    assert ("Inspect auth.py and return findings." in retry_prompt) is repeats_prompt
+    if repeats_prompt:
+        final_prompt = run_advisor.with_completion_authority("Inspect auth.py and return findings.", provider)
+        assert retry_prompt.endswith("\n\n" + final_prompt)
+        assert "--resume" not in retry
+    else:
+        assert retry[-3:-1] == ["--resume", session_id] and "\n\n" not in retry_prompt

@@ -1,7 +1,7 @@
 ---
 name: delegate-code
 metadata:
-  version: "0.16.0"
+  version: "0.17.0"
 description: Delegates a scoped implementation task to a local Codex, Claude Code or Antigravity CLI in its own git worktree, then reviews the diff and the returned Outcome and Next step. Use when the user asks to hand coding work to Codex, Claude or Antigravity from another agent. Avoid for read-only opinions, image generation, or work the current agent should do itself.
 ---
 
@@ -22,10 +22,10 @@ Use the worker the user names. If the user names none, ask, or pick `codex` for 
 | Subcommand | Workflow step | What it does |
 | --- | --- | --- |
 | `start` | 6, 7 | Checks `.delegate-code/` is ignored, uses the step 4 worktree (`--existing-worktree`) or creates it, reads `$TASK/brief.md` unless `--brief-file` names another, writes the run note, runs the worker in restricted mode (unless `--full-access`) under a 1800 s watchdog (`--timeout-seconds`), and returns `status`, `session_id`, `worker_status`, `outcome`, `next_step` and `metrics` (`wall_seconds`, `turns`, `cost_usd`, tokens; `null` when the CLI reports none). The worker's prompt gets one appended `Time limit: <seconds>s` line; `$TASK/brief.md` stays the clean brief. `--check-cmd '<check>'` only records the brief's check in the run note for `check`; `start` never runs it |
-| `check` | 8 | After you inspect the diff, runs the recorded (or `--check-cmd`) check once in the worktree with `/bin/sh`, writes `$TASK/check.log`, records `last_check`, and returns `check` (`command`, `passed`, `exit_code`, `timed_out`, `log_path`); exit 0 only when it passes. It refuses while a worker or check runs, and `status` shows `running` while it runs |
+| `check` | 8 | After you inspect the diff, runs the recorded (or `--check-cmd`) check once in the worktree with `/bin/sh`, writes `$TASK/check.log`, records `last_check`, and returns `check` (`command`, `passed`, `exit_code`, `timed_out`, `log_path`, and on failure `failure_excerpt`: a bounded excerpt of the untouched log whose `[N lines omitted; read <log>:L<a>-L<b>]` pointers name exact lines); exit 0 only when it passes. It refuses while a worker or check runs, and `status` shows `running` while it runs |
 | `resume` | 8 | Sends `--fix-file` to the same session (or, with `--fresh`, a new session in the same worktree) with the same access mode, clears `last_check`, and records the latest session id, `metrics` and every run's summary in `runs`; a capped Claude run needs the remaining `--max-budget-usd`. It allows one correction per delegation: a second `resume` or `resume --fresh` exits 2 |
-| `status` | checks | Read-only `running`, `finished`, `abandoned` or `unknown` per delegation, with the last run's `metrics` summary, `runs`, `last_check`, and, for Codex and Claude, `steps` so far and `last_event` (the latest command, edited file or message) from `events.jsonl` |
-| `bundle` | 8 | Writes `.delegate-code/<slug>.review/` and returns the `fingerprint` without staging anything in the worktree; `--since-fingerprint <earlier>` also writes `delta.patch` with only the changes since that bundle |
+| `status` | checks | Read-only `running`, `finished`, `abandoned` or `unknown` per delegation, with the last run's `metrics` summary, `runs`, `last_check`, and, for Codex and Claude, `steps` so far and `last_event` (the latest command, edited file or message) from `events.jsonl`, plus `loops` (tool calls repeated 3+ times with no file edit between) only when any exist |
+| `bundle` | 8 | Writes `.delegate-code/<slug>.review/` and returns the `fingerprint`, per-file `diff_stats` and each written file's `bundle_bytes` (the patches stay verbatim) without staging anything in the worktree; `--since-fingerprint <earlier>` also writes `delta.patch` with only the changes since that bundle |
 | `apply` | 9 | With `--confirm`, refuses a `--expected-fingerprint` mismatch, then `git apply`s the fingerprinted tree's diff into the main checkout; keeps the worktree |
 | `cleanup` | 9 | With `--confirm`, removes a `finished` or `abandoned` worktree, run note, review folder and branch |
 
@@ -114,7 +114,7 @@ Once the user asks for the delegation, these steps need no further approval: rea
    - list and review every changed file outside the brief's allowed file list, even when the edit looks harmless;
    - if the diff touches any file the check depends on, review those edits before running anything, report them, and confirm that no test was weakened, skipped or deleted and no check file runs unexpected commands;
    - review the diff against the brief;
-   - only then run `check --slug <slug>` (when a repo-local check command applies) and compare it with the step 4 baseline; on `passed: false`, read `$TASK/check.log`.
+   - only then run `check --slug <slug>` (when a repo-local check command applies) and compare it with the step 4 baseline; on `passed: false`, start from `failure_excerpt`, read the `$TASK/check.log` lines its pointers name, and read more of `$TASK/check.log` when a kept line ends in `[...]` or needs more context.
 
    **Independent review.** The caller planned the task and is not neutral. If the user asks for an independent review, or the change is risky (security, data, public API), run `second-opinion` with a provider that is neither the worker nor you, on the bundle that the runner's `bundle` writes to `.delegate-code/<slug>.review/` (`brief.md`, `final.md`, `diff.patch`), next to the worktree and not inside it. Ask the reviewer for two separate answers and one line:
    - **Brief**: met, not met, or cannot verify from the diff, for each done criterion.

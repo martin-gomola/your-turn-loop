@@ -431,10 +431,12 @@ def main(argv: list[str] | None = None) -> int:
         attempts = [run_once(command, repo_root, args.timeout_seconds, args.provider)]
         # A retry continues the same conversation, so the caller ends up with one session id.
         session = attempts[-1]["session_id"] or args.resume
+        # A resumed Claude session already holds the original prompt; stateless retries need it again.
+        original = "" if args.provider == "claude" and session else "\n\n" + final_prompt
         if attempts[-1]["status"] == "protocol" and args.protocol_retries == 1:
             retry_prompt = (
                 "Protocol correction: return the completed read-only review now. "
-                "Do not ask questions or request confirmation.\n\n" + final_prompt
+                "Do not ask questions or request confirmation." + original
             )
             command = build_command(
                 args.provider,
@@ -452,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
                 "terminal commands or requesting new permissions. Use native read-only file tools "
                 "and the supplied context only. If evidence is unavailable, state the uncertainty "
                 "instead of invoking a command. Do not modify permission settings and do not use "
-                "a dangerous permission bypass.\n\n" + final_prompt
+                "a dangerous permission bypass." + original
             )
             command = build_command(
                 args.provider,

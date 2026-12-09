@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -825,6 +826,7 @@ def test_check_timeout_kills_its_process_group(env, capsys) -> None:
     assert time.monotonic() - began < 15
     assert code == 124 and out["status"] == "timeout" and out["check"]["timed_out"] is True
     assert out["check"]["exit_code"] == 124 and out["check"]["passed"] is False
+    assert "failure_excerpt" in out["check"]
     pid = int(child.read_text())
     for _ in range(50):
         try:
@@ -1155,3 +1157,397 @@ def test_bundle_task_dir_must_match_and_since_fingerprint_writes_delta(env, caps
         assert code == rw.ERROR_EXIT_CODE and "--since-fingerprint" in out["error"]
     assert call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))[0] == 0
     assert not (review / "delta.patch").exists()
+
+
+# ---------------------------------------------------------------- check-log distiller
+
+POINTER = re.compile(r"^\[(\d+) lines omitted; read (.+):L(\d+)-L(\d+)\]$")
+
+
+def distill_file(tmp_path: Path, lines: list[str] | None = None, raw: bytes | None = None) -> tuple[str, Path]:
+    log = tmp_path / "check.log"
+    log.write_bytes(raw if raw is not None else ("\n".join(lines) + "\n").encode())
+    return rw.distill_log(log.read_bytes().decode(), str(log)), log
+
+
+def verify_excerpt(excerpt: str, log: Path) -> int:
+    """Walk the excerpt against the file: every kept line and every pointer maps to exact 1-indexed lines."""
+    raw = log.read_bytes()
+    original = rw.normalize_log(raw.decode())
+    cursor = pointers = 0
+    for line in excerpt.split("\n"):
+        match = POINTER.match(line)
+        if match:
+            count, path, first, last = int(match[1]), match[2], int(match[3]), int(match[4])
+            assert path == str(log) and first == cursor + 1 and last - first + 1 == count
+            cursor, pointers = last, pointers + 1
+        else:
+            assert line == original[cursor] or (line.endswith(" [...]") and original[cursor].startswith(line[:-6]))
+            cursor += 1
+    assert cursor == len(original) == raw.count(b"\n")
+    assert len(excerpt.split("\n")) <= 100 and len(excerpt) <= 8000
+    return pointers
+
+
+def test_distill_short_log_passes_through_normalized(tmp_path: Path) -> None:
+    excerpt, _ = distill_file(tmp_path, ["collecting", "FAILED tests/test_a.py::test_x - assert 1 == 2"])
+    assert excerpt == "collecting\nFAILED tests/test_a.py::test_x - assert 1 == 2"
+
+
+def test_distill_strips_ansi_and_resolves_carriage_return_spinners(tmp_path: Path) -> None:
+    raw = (b"\x1b[32mok\x1b[0m build\r\n"
+           b"Downloading 10%\rDownloading 50%\rDownloading 100%\r\n"
+           b"\x1b]0;title\x07\x1b[1;31mERROR\x1b[0m: build failed\n")
+    excerpt, _ = distill_file(tmp_path, raw=raw)
+    assert excerpt == "ok build\nDownloading 100%\nERROR: build failed"
+    # The same noise in a long log keeps the original numbering.
+    filler = b"".join(b"\x1b[2mstep %03d\x1b[0m compiled successfully\r\n" % i for i in range(200))
+    excerpt, log = distill_file(tmp_path, raw=filler + b"fetch 1%\rfetch 99%\r\n" + b"\x1b[31mERROR\x1b[0m: link failed\r\n")
+    assert "fetch 99%\nERROR: link failed" in excerpt and "\x1b" not in excerpt and "\r" not in excerpt
+    assert verify_excerpt(excerpt, log) == 1 and f"[199 lines omitted; read {log}:L1-L199]" in excerpt
+
+
+def test_distill_pytest_failure(tmp_path: Path) -> None:
+    lines = ["============================= test session starts =============================="]
+    lines += [f"tests/test_module_{i:03d}.py::test_handles_input PASSED" for i in range(150)]
+    lines += [
+        "=================================== FAILURES ===================================",
+        "_________________________________ test_parse __________________________________",
+        "    def test_parse():",
+        ">       assert parse('x') == 2",
+        "E       assert 1 == 2",
+        "",
+        "tests/test_parse.py:12: AssertionError",
+        "=========================== short test summary info ============================",
+        "FAILED tests/test_parse.py::test_parse - assert 1 == 2",
+        "========================= 1 failed, 150 passed in 2.31s =========================",
+    ]
+    excerpt, log = distill_file(tmp_path, lines)
+    for kept in ("_ test_parse _", "E       assert 1 == 2", "tests/test_parse.py:12: AssertionError",
+                 "FAILED tests/test_parse.py::test_parse", "1 failed, 150 passed in 2.31s"):
+        assert kept in excerpt
+    assert excerpt.count("PASSED") < 5 and verify_excerpt(excerpt, log) >= 1
+
+
+def test_distill_jest_failure(tmp_path: Path) -> None:
+    lines = [f"PASS src/components/module_{i:03d}/index.test.js (0.{i:03d} s)" for i in range(150)]
+    lines += [
+        "FAIL src/parse.test.js",
+        "  ● parse › handles empty input",
+        "",
+        "    expect(received).toBe(expected) // Object.is equality",
+        "",
+        "    Expected: 2",
+        "    Received: 1",
+        "",
+        "      at Object.<anonymous> (src/parse.test.js:5:23)",
+        "",
+        "Tests:       1 failed, 150 passed, 151 total",
+    ]
+    excerpt, log = distill_file(tmp_path, lines)
+    for kept in ("FAIL src/parse.test.js", "● parse › handles empty input", "Tests:       1 failed, 150 passed",
+                 "Expected: 2", "Received: 1", "src/parse.test.js:5:23"):
+        assert kept in excerpt
+    assert excerpt.count("PASS src/") < 5 and verify_excerpt(excerpt, log) >= 1
+
+
+def test_distill_cap_holds_with_a_long_log_path(tmp_path: Path) -> None:
+    folder = tmp_path
+    while len(str(folder / "check.log")) < 400:
+        folder = folder / ("d" * 100)
+    folder.mkdir(parents=True)
+    lines = [f"ERROR {i:04d} " + "x" * 389 for i in range(300)]
+    assert all(len(line) == 400 for line in lines)
+    excerpt, log = distill_file(folder, lines)
+    assert len(str(log)) >= 400 and len(excerpt) <= 8000
+    assert verify_excerpt(excerpt, log) == 1  # exact pointer lines and the 8,000-character cap
+
+
+def test_distill_cargo_failure(tmp_path: Path) -> None:
+    lines = [f"   Compiling crate_number_{i:03d} v0.1.{i} (registry index)" for i in range(150)]
+    lines += [
+        "error[E0308]: mismatched types",
+        " --> src/main.rs:4:18",
+        "  |",
+        "4 |     let x: u32 = \"a\";",
+        "  |                  ^^^ expected `u32`, found `&str`",
+        "",
+        "error: could not compile `app` (bin \"app\") due to 1 previous error",
+    ]
+    lines += [f"test integration::module_{i:03d}::case_handles_input ... ok" for i in range(100)]
+    lines += ["---- tests::adds stdout ----", "thread 'tests::adds' panicked at src/lib.rs:10:5:",
+              "test result: FAILED. 41 passed; 1 failed; 0 ignored"]
+    excerpt, log = distill_file(tmp_path, lines)
+    for kept in ("error[E0308]: mismatched types", " --> src/main.rs:4:18", "could not compile `app`",
+                 "---- tests::adds stdout ----", "panicked at src/lib.rs:10:5", "test result: FAILED."):
+        assert kept in excerpt
+    assert "Compiling crate_number_050" not in excerpt and verify_excerpt(excerpt, log) >= 2
+
+
+def test_distill_tsc_failure(tmp_path: Path) -> None:
+    lines = [f"[{i:03d}] Checking src/components/widget_{i:03d}.tsx for type information" for i in range(150)]
+    lines += ["src/app.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+              "Found 1 error in src/app.ts:12"]
+    excerpt, log = distill_file(tmp_path, lines)
+    assert "src/app.ts(12,5): error TS2322" in excerpt and "Found 1 error in src/app.ts:12" in excerpt
+    assert "widget_050" not in excerpt and verify_excerpt(excerpt, log) == 1
+
+
+def test_distill_keeps_whole_chained_traceback(tmp_path: Path) -> None:
+    block = [
+        "Traceback (most recent call last):",
+        '  File "app.py", line 3, in load',
+        "    return int(value)",
+        "ValueError: invalid literal for int() with base 10: 'x'",
+        "",
+        "During handling of the above exception, another exception occurred:",
+        "",
+        "Traceback (most recent call last):",
+        '  File "app.py", line 9, in main',
+        '    load("x")',
+        "RuntimeError: config is broken",
+    ]
+    lines = [f"collecting module_{i:03d} with fixture setup complete" for i in range(150)] + block
+    lines += [f"teardown module_{i:03d} completed cleanly" for i in range(50)]
+    excerpt, log = distill_file(tmp_path, lines)
+    assert "\n".join(block) in excerpt and verify_excerpt(excerpt, log) == 2
+
+
+def test_distill_scrubs_zero_result_lines_and_falls_back_to_head_and_tail(tmp_path: Path) -> None:
+    lines = [f"module_{i:03d}: checked, 0 errors; Failed: 0; 0 failures; ERRORS: 0; 0 FAILED" for i in range(200)]
+    excerpt, log = distill_file(tmp_path, lines)
+    assert verify_excerpt(excerpt, log) == 1
+    assert f"[140 lines omitted; read {log}:L21-L160]" in excerpt  # no false anchor: plain head + tail
+
+
+def test_distill_long_timeout_log_without_errors_keeps_head_and_tail(tmp_path: Path) -> None:
+    lines = [f"processing batch {i:04d} of 9999 rows, elapsed {i}s" for i in range(300)]
+    excerpt, log = distill_file(tmp_path, lines)
+    out = excerpt.split("\n")
+    assert out[:20] == lines[:20] and out[-40:] == lines[-40:]
+    assert out[20] == f"[240 lines omitted; read {log}:L21-L260]" and verify_excerpt(excerpt, log) == 1
+
+
+def test_distill_collapses_repeated_warnings(tmp_path: Path) -> None:
+    lines = [f"collecting module_{i:03d} with fixture setup complete" for i in range(150)]
+    lines += ["src/a.py:10: DeprecationWarning: pkg_resources is deprecated"] * 100
+    lines += ["ERROR: tests failed", "see above"] + [f"teardown {i:03d} completed cleanly" for i in range(50)]
+    excerpt, log = distill_file(tmp_path, lines)
+    assert excerpt.count("DeprecationWarning") == 1
+    assert f"src/a.py:10: DeprecationWarning: pkg_resources is deprecated\n[99 lines omitted; read {log}:L152-L250]" in excerpt
+    assert "ERROR: tests failed" in excerpt and verify_excerpt(excerpt, log) >= 2
+    # Different text after the first separator is not a repeat.
+    assert rw.warning_key("a.py:1: Warning: x") != rw.warning_key("a.py:1: Warning: y")
+
+
+def test_distill_caps_size_and_truncates_huge_lines(tmp_path: Path) -> None:
+    lines = [f"error: thing {i} broke at src/file_{i}.rs" for i in range(2000)]
+    lines[1000] = "error: " + "x" * 20_000
+    excerpt, log = distill_file(tmp_path, lines)
+    assert verify_excerpt(excerpt, log) >= 1  # also checks the 100-line and 8,000-character caps
+    assert excerpt.endswith(lines[-1])  # the tail (summary and last error) wins
+    long_lines = ["error: " + "y" * 900 for _ in range(30)] + [f"step {i} ok" for i in range(100)]
+    excerpt, log = distill_file(tmp_path, long_lines)
+    assert " [...]" in excerpt and verify_excerpt(excerpt, log) >= 1
+
+
+def test_distill_returns_log_when_distilling_saves_nothing(tmp_path: Path) -> None:
+    lines = [f"error: {i:03d} " + "z" * 50 for i in range(90)]
+    excerpt, _ = distill_file(tmp_path, lines)
+    assert excerpt == "\n".join(lines)
+
+
+def test_failed_check_returns_excerpt_and_leaves_log_and_note_untouched(env, capsys) -> None:
+    source = env["root"] / "source.log"
+    body = b"".join(b"\x1b[2mstep %03d\x1b[0m compiled successfully\r\n" % i for i in range(200))
+    source.write_bytes(body + b"\x1b[31mERROR\x1b[0m: link failed\r\n" + b"done\n")
+    assert start(env, capsys, "codex", "feat", "--check-cmd", f"cat {source}; exit 1")[0] == 0
+    code, out = check(env, capsys)
+    log = env["task"] / "check.log"
+    assert code == rw.STATUS_EXIT_CODES["failed"] and log.read_bytes() == source.read_bytes()
+    excerpt = out["check"]["failure_excerpt"]
+    assert "ERROR: link failed" in excerpt and verify_excerpt(excerpt, log) == 1
+    note = rw.read_note(rw.Layout(env["repo"], "feat"))
+    assert json.loads(note["last_check"]) == {"passed": False, "exit_code": 1, "timed_out": False}
+    code, out = check(env, capsys, "feat", "--check-cmd", "true")
+    assert code == 0 and "failure_excerpt" not in out["check"]
+
+
+# ---------------------------------------------------------------- tool-loop telemetry
+
+
+def claude_events(path: Path, calls: list[tuple]) -> Path:
+    """calls: (tool_use id, name, input); one assistant event per call."""
+    path.write_text("\n".join(
+        json.dumps({"type": "assistant", "message": {"id": f"m-{block_id}", "content": [
+            {"type": "tool_use", "id": block_id, "name": name, "input": tool_input}]}})
+        for block_id, name, tool_input in calls
+    ) + "\n")
+    return path
+
+
+def codex_events(path: Path, items: list[dict]) -> Path:
+    lines = []
+    for item in items:
+        lines.append(json.dumps({"type": "item.started", "item": item}))
+        lines.append(json.dumps({"type": "item.completed", "item": item}))
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def loops_of(worker: str, path: Path) -> list[dict]:
+    found: list[dict] = []
+    rw.stream_progress(worker, path, found)
+    return found
+
+
+def test_loops_flag_repeated_failing_command(tmp_path: Path) -> None:
+    run = {"type": "command_execution", "command": "pytest tests/test_a.py -x"}
+    events = codex_events(tmp_path / "codex.jsonl", [run] * 4 + [{"type": "agent_message", "text": "hm"}])
+    assert loops_of("codex", events) == [{"tool": "command", "sample": "pytest tests/test_a.py -x", "count": 4}]
+    events = claude_events(tmp_path / "claude.jsonl", [(f"t{i}", "Bash", {"command": "make test"}) for i in range(3)])
+    assert loops_of("claude", events) == [{"tool": "Bash", "sample": "make test", "count": 3}]
+    assert loops_of("claude", claude_events(tmp_path / "two.jsonl", [("a", "Bash", {"command": "ls"})] * 1)) == []
+
+
+def test_loops_merge_paginated_refetches(tmp_path: Path) -> None:
+    calls = [("t1", "Bash", {"command": "grep -n TODO big.log | head -n 50"}),
+             ("t2", "Bash", {"command": "grep -n TODO big.log | head -n 100"}),
+             ("t3", "Bash", {"command": "grep -n TODO big.log | tail -20"}),
+             ("t4", "Bash", {"command": "grep -n TODO big.log | head -200 | tail -n 100"})]
+    loops = loops_of("claude", claude_events(tmp_path / "claude.jsonl", calls))
+    assert loops == [{"tool": "Bash", "sample": "grep -n TODO big.log | head -n 50", "count": 4}]
+    items = [{"type": "command_execution", "command": f"/bin/zsh -lc 'cat log.txt | head -n {i}'"} for i in (40, 80, 120)]
+    assert loops_of("codex", codex_events(tmp_path / "codex.jsonl", items)) == [
+        {"tool": "command", "sample": "/bin/zsh -lc 'cat log.txt | head -n 40'", "count": 3}]
+    assert rw.canonical_shell("cat a.txt | head -n 5") == "cat a.txt"
+    assert rw.canonical_shell("git log -5 file2.py") == "git log -N file2.py"
+
+
+def test_loops_keep_numeric_path_segments_and_report_post_edit_samples(tmp_path: Path) -> None:
+    paths = [(f"c{n}", "Bash", {"command": f"cat fixtures/{n}/input"}) for n in (10, 20, 30)]
+    assert loops_of("claude", claude_events(tmp_path / "paths.jsonl", paths)) == []
+    calls = [("h0", "Bash", {"command": "head -n 10 big.log"}), ("e", "Edit", {"file_path": "a.py"})]
+    calls += [(f"h{i}", "Bash", {"command": "head -n 50 big.log"}) for i in range(1, 4)]
+    assert loops_of("claude", claude_events(tmp_path / "edit.jsonl", calls)) == [
+        {"tool": "Bash", "sample": "head -n 50 big.log", "count": 3}]
+
+
+def test_loops_count_replayed_claude_tool_use_once(tmp_path: Path) -> None:
+    replayed = [("same", "Bash", {"command": "make test"})] * 3 + [("other", "Bash", {"command": "make test"})]
+    assert loops_of("claude", claude_events(tmp_path / "replay.jsonl", replayed)) == []
+    distinct = [(f"id{i}", "Bash", {"command": "make test"}) for i in range(3)] + [("id0", "Bash", {"command": "make test"})]
+    assert loops_of("claude", claude_events(tmp_path / "distinct.jsonl", distinct))[0]["count"] == 3
+
+
+def test_loops_ignore_edit_test_fix_cycles(tmp_path: Path) -> None:
+    test = ("Bash", {"command": "pytest -q"})
+    calls = []
+    for i, editor in enumerate(("Edit", "Write", "MultiEdit", "NotebookEdit")):
+        calls += [(f"r{i}a", *test), (f"r{i}b", *test), (f"e{i}", editor, {"file_path": "a.py"})]
+    calls.append(("last", *test))
+    assert loops_of("claude", claude_events(tmp_path / "claude.jsonl", calls)) == []
+    run = {"type": "command_execution", "command": "cargo test"}
+    change = {"type": "file_change", "changes": [{"path": "src/lib.rs"}]}
+    assert loops_of("codex", codex_events(tmp_path / "codex.jsonl", [run, run, change, run, run, change, run])) == []
+
+
+def test_loops_keep_distinct_searches_and_files_apart(tmp_path: Path) -> None:
+    searches = [("g1", "Grep", {"pattern": "foo", "path": "src"}), ("g2", "Grep", {"pattern": "foo", "path": "tests"}),
+                ("g3", "Grep", {"pattern": "bar", "path": "src"}), ("g4", "Grep", {"pattern": "foo", "path": "lib"}),
+                ("g5", "Glob", {"pattern": "**/*.py"}), ("g6", "Glob", {"pattern": "**/*.ts"}),
+                ("r1", "Read", {"file_path": "a.py"}), ("r2", "Read", {"file_path": "b.py"}),
+                ("r3", "Read", {"file_path": "c.py"})]
+    assert loops_of("claude", claude_events(tmp_path / "distinct.jsonl", searches)) == []
+    rereads = [(f"r{i}", "Read", {"file_path": "big.py", "offset": i * 100, "limit": 100}) for i in range(3)]
+    rereads += [(f"g{i}", "Grep", {"pattern": "foo", "path": "src"}) for i in range(3)]
+    assert loops_of("claude", claude_events(tmp_path / "rereads.jsonl", rereads)) == [
+        {"tool": "Grep", "sample": "foo in src", "count": 3},
+        {"tool": "Read", "sample": "big.py", "count": 3},
+    ]
+
+
+def test_status_shows_loops_only_when_present(env, capsys) -> None:
+    assert start(env, capsys, "claude")[0] == 0
+    status = lambda: call(capsys, "status", "--slug", "feat", "--repo-root", str(env["repo"]))[1]["delegations"][0]
+    assert "loops" not in status()
+    events = env["task"] / "events.jsonl"
+    claude_events(events, [(f"t{i}", "Bash", {"command": f"npm test 2>&1 | tail -n {i}"}) for i in range(5)])
+    entry = status()
+    assert entry["loops"] == [{"tool": "Bash", "sample": "npm test 2>&1 | tail -n 0", "count": 5}]
+    assert entry["steps"] == 5 and not any("token" in key or "cost" in key for key in entry["loops"][0])
+
+
+# ---------------------------------------------------------------- bundle metadata
+
+
+def stats_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "stats"
+    repo.mkdir()
+    run_git(repo, "init", "-q", "-b", "main")
+    (repo / "old.txt").write_text("".join(f"line {i}\n" for i in range(10)))
+    run_git(repo, "add", "old.txt")
+    run_git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "init")  # pii:allow
+    return repo
+
+
+def test_diff_stats_follows_pure_renames_like_changed_files(tmp_path: Path) -> None:
+    repo = stats_repo(tmp_path)
+    run_git(repo, "mv", "old.txt", "new.txt")
+    tree = run_git(repo, "write-tree").strip()
+    layout = type("L", (), {"worktree": repo})()
+    assert rw.diff_stats(layout, tree) == {
+        "files": [{"path": "new.txt", "insertions": 0, "deletions": 0, "binary": False}],
+        "totals": {"files": 1, "insertions": 0, "deletions": 0, "binary_files": 0},
+    }
+    assert rw.tree_files(layout, tree) == ["new.txt"]
+
+
+def test_diff_stats_parses_special_and_non_utf8_paths_as_bytes(tmp_path: Path) -> None:
+    repo = stats_repo(tmp_path)
+    blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=b"a\nb\n",
+                          check=True, capture_output=True).stdout.strip().decode()
+    for name in (b"cr\rname.txt", b"caf\xe9.txt"):  # added through the index: no file system needs to allow them
+        subprocess.run([b"git", b"-C", bytes(repo), b"update-index", b"--add", b"--cacheinfo",
+                        b"100644," + blob.encode() + b"," + name], check=True, capture_output=True)
+    tree = run_git(repo, "write-tree").strip()
+    stats = rw.diff_stats(type("L", (), {"worktree": repo})(), tree)
+    assert [entry["path"] for entry in stats["files"]] == ["caf�.txt", "cr\rname.txt"]
+    assert stats["totals"] == {"files": 2, "insertions": 4, "deletions": 0, "binary_files": 0}
+
+
+def test_bundle_reports_diff_stats_and_exact_bundle_bytes(env, capsys) -> None:
+    repo = env["repo"]
+    assert start(env, capsys)[0] == 0
+    worktree = repo / ".delegate-code" / "feat"
+    (worktree / "README.md").write_text("hello there\n")
+    (worktree / "multi.txt").write_text("a\nb\nc\n")
+    (worktree / "bin.dat").write_bytes(b"\x00\x01\x02binary\x00")
+    code, out = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == 0
+    assert out["diff_stats"] == {
+        "files": [
+            {"path": "README.md", "insertions": 1, "deletions": 1, "binary": False},
+            {"path": "bin.dat", "insertions": None, "deletions": None, "binary": True},
+            {"path": "feature.txt", "insertions": 1, "deletions": 0, "binary": False},
+            {"path": "multi.txt", "insertions": 3, "deletions": 0, "binary": False},
+        ],
+        "totals": {"files": 4, "insertions": 5, "deletions": 1, "binary_files": 1},
+    }
+    review = repo / ".delegate-code" / "feat.review"
+    assert out["bundle_bytes"] == {name: (review / name).stat().st_size for name in ("brief.md", "final.md", "diff.patch")}
+    expected = subprocess.run(["git", "-C", str(worktree), "diff", "--binary", "HEAD", out["fingerprint"]],
+                              check=True, capture_output=True).stdout
+    assert (review / "diff.patch").read_bytes() == expected  # verbatim
+
+    (worktree / "later.txt").write_text("x\ny\n")
+    code, second = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo),
+                        "--since-fingerprint", out["fingerprint"])
+    assert code == 0 and set(second["bundle_bytes"]) == {"brief.md", "final.md", "diff.patch", "delta.patch"}
+    assert all(size == (review / name).stat().st_size for name, size in second["bundle_bytes"].items())
+    assert second["diff_stats"]["totals"] == {"files": 5, "insertions": 7, "deletions": 1, "binary_files": 1}
+    expected = subprocess.run(["git", "-C", str(worktree), "diff", "--binary", "HEAD", second["fingerprint"]],
+                              check=True, capture_output=True).stdout
+    delta = subprocess.run(["git", "-C", str(worktree), "diff", "--binary", out["fingerprint"], second["fingerprint"]],
+                           check=True, capture_output=True).stdout
+    assert (review / "diff.patch").read_bytes() == expected and (review / "delta.patch").read_bytes() == delta
