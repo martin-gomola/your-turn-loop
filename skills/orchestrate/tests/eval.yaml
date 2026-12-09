@@ -125,5 +125,17 @@ cases:
         - "Does not delegate or start the `not started` row."
         - "Judges the ready-to-merge tasks against the done criteria from their worktrees, not from HEAD."
 
+  - name: per_task_roles_swap_reviewer
+    prompt: |
+      In Cursor: orchestrate adding a new auth policy module in src/auth.py and a separate standalone
+      regression test suite in tests/test_regression.py. Standing instructions contain:
+      "Your Turn roles (per task): default worker codex, reviewer claude; hard design worker claude, reviewer codex."
+    rubric:
+      expectations:
+        - "Assigns worker claude and reviewer codex to the hard design auth policy task, and worker codex and reviewer claude to the standalone regression test suite task."
+        - "Does not ask the user to choose roles and states that roles came from standing instructions."
+        - "Shows both worker and reviewer per code task in the plan table."
+        - "Keeps every task's reviewer distinct from both that task's worker and Cursor."
+
 threshold:
   pass_rate: 0.8

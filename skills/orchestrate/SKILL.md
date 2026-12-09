@@ -1,7 +1,7 @@
 ---
 name: orchestrate
 metadata:
-  version: "0.5.0"
+  version: "0.6.0"
 description: Takes one goal with several parts, splits it into tasks, assigns a worker and reviewer among the local Codex, Claude Code and Antigravity CLIs and routes images, then runs the Your Turn Loop skills to the end without the user pasting between agents. Use when the user has a multi-task goal to coordinate across agents, names roles such as "worker codex, reviewer claude", or asks the agent to orchestrate. Avoid for a single brief, one read-only review, one delegation of one scoped task, an image alone, or work the current agent should do itself.
 ---
 
@@ -23,28 +23,35 @@ in. It installs nothing and never reads or prints credentials.
 
 Worker and reviewer are delegated roles, and their own skills' rules apply.
 Neither role is ever the agent you are running in. Cursor orchestrates but is
-never a worker or reviewer. The reviewer is neither the worker nor you.
+never a worker or reviewer. For each task, the reviewer is neither that task's
+worker nor you.
 
 Images are not a delegated role. If you have your own image tool, Codex
 included, make them with it. Without one, hand them to a local Codex through
 `codex-image`.
 
-Resolve the worker and the reviewer once per goal, each on its own through
-rules 1, 2 and 3 in this order:
+Resolve roles once per goal (a single pair or per-task routing) through rules
+1, 2 and 3 in this order:
 
 1. **The request.** Use roles the user names, such as "worker: codex, reviewer:
-   claude", including a different worker per task or optional model and effort
-   hints such as "worker: codex (medium), reviewer: claude (sonnet, high)".
-2. **Standing preference.** Otherwise use a line the user keeps in the agent's
-   instructions (`AGENTS.md`, `CLAUDE.md` or the agent's global instructions),
-   such as `Your Turn roles: worker codex, reviewer claude` (with optional
-   model and effort hints in parentheses). Say where the roles came from.
+   claude", per-task overrides such as "core: claude, tests: codex", or
+   optional model and effort hints such as "worker: codex (medium), reviewer:
+   claude (sonnet, high)".
+2. **Standing preference.** Otherwise use a `Your Turn roles` line or block in
+   the agent's instructions (`AGENTS.md`, `CLAUDE.md` or global rules), either
+   a single pair (`Your Turn roles: worker codex, reviewer claude`) or per-task
+   routing by work type, with optional model and effort hints in parentheses.
+   Say where the roles came from.
 3. **Proposal.** Otherwise propose, from the installed CLIs, the ones that
    suit the task and keep the boundaries above: a worker among `codex`,
    `claude` and `agy` that is neither you nor Cursor, and a reviewer among
    `claude`, `codex` and `gemini` that is neither that worker, nor you, nor
    Cursor. Ask the user once and wait for the answer before the first
    delegation, because roles decide whose quota and judgment the goal uses.
+
+When a per-task worker matches the default reviewer, swap that task's reviewer
+to the other configured agent so every task keeps an independent reviewer
+without asking again.
 
 If no hint is given, keep each CLI's default model and effort. Pass optional
 model or effort flags only after you confirm them in that CLI's `--help`.
@@ -70,11 +77,14 @@ the order below matters, for the reason given.
    record. Write the goal, the done criteria and what is out of scope at the top of that `plan.md`. Each
    delegated task costs a brief, a worktree, a worker run and a review, and
    uses the user's quota. Delegate a part only when it is independent of the
-   others or too large to review as one diff. Keep tightly coupled or small
-   parts in one task, or do them yourself as local. Give each task its kind
+   others or too large to review as one diff.    Keep tightly coupled or small
+   parts in one task, or do them yourself as local. Do not split a feature and
+   its basic proving unit test into two worktrees just to swap workers;
+   separate tests into their own task only when they are a standalone suite,
+   regression pass or independent work. Give each task its kind
    (code, image, review, or local for a task you do yourself) and, for code,
-   its worker. Show the plan and roles to the user in a short table. If no
-   role waits on the user, start.
+   its worker and reviewer. Show the plan and roles to the user in a short
+   table. If no role waits on the user, start.
 2. **Brief each task.** When `orchestrate` composes `delegate-code`, this
    rule replaces its use of `what-to-ask` whenever installed: use `what-to-ask`
    when you turn rough or ambiguous notes into a brief, and write `brief.md`
@@ -91,8 +101,9 @@ the order below matters, for the reason given.
    - local: do it yourself.
 4. **Review and stuck-worker consult.** Before you ask for merge approval,
    follow `delegate-code`'s verification for every code task. Then run its
-   independent review through `second-opinion` with the reviewer resolved
-   above, so the judgment comes from neither the planner nor the worker. If you have no reviewer,
+   independent review through `second-opinion` with that task's reviewer
+   resolved above, so the judgment comes from neither the planner nor the
+   worker. If you have no reviewer,
    because no eligible third CLI is installed or the user declines one, run
    that review only when the change is risky. When a correction changes more
    than a few lines and you have a reviewer, you may run one delta review in
