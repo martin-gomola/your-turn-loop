@@ -382,12 +382,22 @@ def stop_group(process: subprocess.Popen) -> None:
         try:
             os.killpg(process.pid, sig)
         except (ProcessLookupError, PermissionError):
-            pass
+            break
         if sig == signal.SIGTERM:
-            try:
-                process.wait(timeout=TERM_GRACE_SECONDS)
-            except subprocess.TimeoutExpired:
-                pass
+            if process.poll() is not None:
+                # Bound the process-group reuse race while giving descendants 0.2 s to exit.
+                deadline = time.monotonic() + 0.2
+                while time.monotonic() < deadline:
+                    try:
+                        os.killpg(process.pid, 0)
+                    except (ProcessLookupError, PermissionError):
+                        break
+                    time.sleep(0.01)
+            else:
+                try:
+                    process.wait(timeout=TERM_GRACE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
     try:
         process.communicate(timeout=2)
     except subprocess.TimeoutExpired:
@@ -430,10 +440,12 @@ def run_watched(
     if on_start:
         on_start(process.pid)
     try:
-        return process.wait(timeout=timeout_seconds), False
+        returncode = process.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         stop_group(process)
         return 124, True
+    stop_group(process)  # A successful worker can still leave descendants in its group.
+    return returncode, False
 
 
 # ---------------------------------------------------------------- results
@@ -607,11 +619,15 @@ def note_runs(note: dict[str, str]) -> list[dict[str, object]]:
     return runs if isinstance(runs, list) and all(isinstance(run, dict) for run in runs) else []
 
 
-def classify(returncode: int, timed_out: bool, result: dict[str, object], log: str = "") -> str:
+def classify(returncode: int, timed_out: bool, result: dict[str, object], log: str = "", worker: str = "") -> str:
     if timed_out or returncode == 124:
         return "timeout"
     lowered = log.lower()
-    if result.get("denied") or all(marker in lowered for marker in PERMISSION_DENIAL_MARKERS):
+    if result.get("denied") or (
+        worker in ("", "agy")
+        and (returncode != 0 or not str(result.get("message") or "").strip())
+        and all(marker in lowered for marker in PERMISSION_DENIAL_MARKERS)
+    ):
         return "permission"
     if result.get("refused"):
         return "refusal"
@@ -678,7 +694,7 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
     with open(log_path, "rb") as handle:  # only this invocation's stderr, not an earlier run's denial
         handle.seek(log_offset)
         log = handle.read().decode("utf-8", errors="replace")
-    status = classify(returncode, timed_out, result, log)
+    status = classify(returncode, timed_out, result, log, worker)
     if result["session_id"]:
         note["session_id"] = check_token(str(result["session_id"]), "session id from worker output")
     note["status"] = status
@@ -959,7 +975,11 @@ def cmd_start(args: argparse.Namespace) -> dict[str, object]:
         atomic_write(task, "brief.md", brief)
     if not args.existing_worktree:
         git(repo, "worktree", "add", "-b", layout.branch, str(layout.worktree), "HEAD")
+    base_commit = git(layout.worktree, "rev-parse", "HEAD").stdout.strip()
+    if not FINGERPRINT.fullmatch(base_commit):
+        raise RunnerError(f"invalid starting commit SHA: {base_commit!r}")
     note = {
+        "base_commit": base_commit,
         "worker": args.worker,
         "task": str(task),
         "access": "full" if args.full_access else "restricted",
@@ -1327,20 +1347,35 @@ def fingerprint(layout: Layout) -> str:
         return git(layout.worktree, "write-tree", env=env).stdout.strip()
 
 
-def tree_patch(layout: Layout, tree: str) -> bytes:
+def resolve_base_commit(layout: Layout, note: dict[str, str]) -> str:
+    """Bind new runs to their starting commit; legacy notes retain the HEAD base."""
+    if "base_commit" not in note:
+        return "HEAD"
+    base = note["base_commit"]
+    if not FINGERPRINT.fullmatch(base):
+        raise RunnerError(f"invalid base_commit in run note: {base!r}; expected a full commit SHA")
+    head = git(layout.worktree, "rev-parse", "HEAD").stdout.strip()
+    if head != base:
+        raise RunnerError(
+            f"worktree HEAD moved since start; base_commit {base}, current HEAD {head}. Main checkout not modified"
+        )
+    return base
+
+
+def tree_patch(layout: Layout, tree: str, base: str = "HEAD") -> bytes:
     """Patch from immutable objects: later index edits cannot change what the hash covers."""
-    return git(layout.worktree, "diff", "--binary", "HEAD", tree, text=False).stdout
+    return git(layout.worktree, "diff", "--no-ext-diff", "--no-textconv", "--binary", base, tree, text=False).stdout
 
 
-def tree_files(layout: Layout, tree: str) -> list[str]:
-    return [line for line in git(layout.worktree, "diff", "--name-only", "HEAD", tree).stdout.splitlines() if line]
+def tree_files(layout: Layout, tree: str, base: str = "HEAD") -> list[str]:
+    return [line for line in git(layout.worktree, "diff", "--no-ext-diff", "--no-textconv", "--name-only", base, tree).stdout.splitlines() if line]
 
 
-def diff_stats(layout: Layout, tree: str) -> dict[str, object]:
+def diff_stats(layout: Layout, tree: str, base: str = "HEAD") -> dict[str, object]:
     """Per-file line counts of the bundled diff; binary files have no line counts."""
     # Bytes: text mode would turn `\r` in a path into `\n` and fail on non-UTF-8 names.
     # Default rename detection, as tree_patch and tree_files use.
-    fields = iter(git(layout.worktree, "diff", "--numstat", "-z", "HEAD", tree, text=False).stdout.split(b"\0"))
+    fields = iter(git(layout.worktree, "diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", base, tree, text=False).stdout.split(b"\0"))
     files = []
     for record in fields:
         if not record:
@@ -1383,7 +1418,8 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
     if not brief.strip():
         raise RunnerError("brief is missing or empty; pass --brief-file")
     tree = fingerprint(layout)
-    diff = tree_patch(layout, tree)
+    base_commit = resolve_base_commit(layout, note)
+    diff = tree_patch(layout, tree, base_commit)
     if layout.review.is_symlink() or (layout.review.exists() and not layout.review.is_dir()):
         raise RunnerError(f"review path is not a plain directory: {layout.review}")
     layout.review.mkdir(exist_ok=True)
@@ -1397,9 +1433,9 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
     if since:
         # Only what the correction changed, for a bounded review of the delta.
         written.append(
-            atomic_write(review, "delta.patch", git(layout.worktree, "diff", "--binary", since, tree, text=False).stdout)
+            atomic_write(review, "delta.patch", git(layout.worktree, "diff", "--no-ext-diff", "--no-textconv", "--binary", since, tree, text=False).stdout)
         )
-        changed = git(layout.worktree, "diff", "--name-only", since, tree).stdout.splitlines()
+        changed = git(layout.worktree, "diff", "--no-ext-diff", "--no-textconv", "--name-only", since, tree).stdout.splitlines()
         delta = {"delta_files": [line for line in changed if line]}
     else:
         (review / "delta.patch").unlink(missing_ok=True)  # a stale delta must not pass as this bundle's
@@ -1409,8 +1445,8 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
         "slug": layout.slug,
         "fingerprint": tree,
         "review_dir": str(review),
-        "changed_files": tree_files(layout, tree),
-        "diff_stats": diff_stats(layout, tree),
+        "changed_files": tree_files(layout, tree, base_commit),
+        "diff_stats": diff_stats(layout, tree, base_commit),
         "bundle_bytes": {path.name: path.stat().st_size for path in written},
         "main_checkout_dirty": dirty,
         **delta,
@@ -1425,17 +1461,19 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, object]:
     repo = require_repo_root(args.repo_root)
     layout = Layout(repo, args.slug)
     actual = fingerprint(layout)
+    note = read_note(layout) or {}
+    base_commit = resolve_base_commit(layout, note)
     if actual != args.expected_fingerprint:
         raise RunnerError(
             f"fingerprint mismatch: expected {args.expected_fingerprint}, worktree is {actual}; "
             "review the new changes before applying. Main checkout not modified"
         )
-    patch = tree_patch(layout, actual)
+    patch = tree_patch(layout, actual, base_commit)
     if not patch.strip():
         raise RunnerError("worktree has no changes to apply")
     git(repo, "apply", "--check", input=patch)
     git(repo, "apply", input=patch)
-    return {"status": "applied", "slug": layout.slug, "fingerprint": actual, "changed_files": tree_files(layout, actual)}
+    return {"status": "applied", "slug": layout.slug, "fingerprint": actual, "changed_files": tree_files(layout, actual, base_commit)}
 
 
 def cmd_cleanup(args: argparse.Namespace) -> dict[str, object]:

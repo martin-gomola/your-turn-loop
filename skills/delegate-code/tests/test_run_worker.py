@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -45,7 +46,7 @@ if mode == "hang":
         os._exit(0)
     time.sleep(60)
 Path("feature.txt").write_text("resumed\n" if resumed else "first\n")
-message = "" if mode == "empty" else (
+message = "" if mode == "empty" or (name == "agy" and mode == "denylog") else (
     "Did the work.\n\n**Status:** DONE\n\n**Outcome:** Added feature.txt; check passed.\n\n**Next step:** none\n"
 )
 if name == "codex":
@@ -330,6 +331,133 @@ def test_codex_start_resume_bundle_apply_cleanup(env, capsys) -> None:
     assert run_git(repo, "branch", "--list", "delegate-code/feat") == ""
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_start_records_exact_worktree_base_commit(env, capsys, existing) -> None:
+    repo = env["repo"]
+    layout = rw.Layout(repo, "feat")
+    base = run_git(repo, "rev-parse", "HEAD").strip()
+    extra = []
+    if existing:
+        run_git(repo, "worktree", "add", "-q", "-b", layout.branch, str(layout.worktree), "HEAD")
+        run_git(layout.worktree, "-c", "user.name=t", "-c", "user.email=t@example.invalid",  # pii:allow
+                "commit", "--allow-empty", "-qm", "worktree baseline")
+        base = run_git(layout.worktree, "rev-parse", "HEAD").strip()
+        assert base != run_git(repo, "rev-parse", "HEAD").strip()
+        extra = ["--existing-worktree"]
+    assert start(env, capsys, "codex", "feat", *extra)[0] == 0
+    assert rw.read_note(layout)["base_commit"] == base
+    assert rw.FINGERPRINT.fullmatch(base)
+
+
+@pytest.mark.parametrize("command", ["bundle", "apply"])
+def test_moved_head_with_identical_fingerprint_is_rejected(env, capsys, command) -> None:
+    repo = env["repo"]
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(repo, "feat")
+    (layout.worktree / "README.md").write_text("reviewed change\n")
+    code, bundle = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == 0
+    base = rw.read_note(layout)["base_commit"]
+    run_git(layout.worktree, "add", "README.md")
+    run_git(layout.worktree, "-c", "user.name=t", "-c", "user.email=t@example.invalid",  # pii:allow
+            "commit", "-qm", "move HEAD without changing working tree")
+    head = run_git(layout.worktree, "rev-parse", "HEAD").strip()
+    assert head != base
+    assert rw.fingerprint(layout) == bundle["fingerprint"]
+    extra = ["--confirm", "--expected-fingerprint", bundle["fingerprint"]] if command == "apply" else []
+    code, out = call(capsys, command, "--slug", "feat", "--repo-root", str(repo), *extra)
+    assert code == rw.ERROR_EXIT_CODE and "worktree HEAD moved since start" in out["error"]
+    assert f"base_commit {base}" in out["error"] and f"current HEAD {head}" in out["error"]
+    assert "Main checkout not modified" in out["error"]
+    assert run_git(repo, "rev-parse", "HEAD").strip() == base
+    assert run_git(repo, "status", "--porcelain") == ""
+    assert (repo / "README.md").read_text() == "hello\n"
+    assert not (repo / "feature.txt").exists()
+
+
+@pytest.mark.parametrize("bad", ["", "HEAD", "abc123", "--help", "g" * 40, "a" * 41])
+def test_invalid_recorded_base_commit_is_rejected(env, capsys, bad) -> None:
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    note = rw.read_note(layout)
+    note["base_commit"] = bad
+    rw.write_note(layout, note)
+    for command in ("bundle", "apply"):
+        extra = ["--confirm", "--expected-fingerprint", rw.fingerprint(layout)] if command == "apply" else []
+        code, out = call(capsys, command, "--slug", "feat", "--repo-root", str(env["repo"]), *extra)
+        assert code == rw.ERROR_EXIT_CODE and "invalid base_commit" in out["error"]
+    assert not (env["repo"] / "feature.txt").exists()
+
+
+def test_legacy_note_without_base_commit_can_bundle_and_apply(env, capsys) -> None:
+    repo = env["repo"]
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(repo, "feat")
+    note = rw.read_note(layout)
+    note.pop("base_commit")
+    rw.write_note(layout, note)
+    assert rw.resolve_base_commit(layout, note) == "HEAD"
+    code, bundle = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == 0 and bundle["changed_files"] == ["feature.txt"]
+    code, out = call(capsys, "apply", "--slug", "feat", "--repo-root", str(repo),
+                     "--confirm", "--expected-fingerprint", bundle["fingerprint"])
+    assert code == 0 and out["status"] == "applied"
+    assert (repo / "feature.txt").read_text() == "first\n"
+
+
+@pytest.mark.parametrize("remove_note", [False, True])
+def test_apply_succeeds_after_task_directory_is_deleted(env, capsys, remove_note) -> None:
+    repo = env["repo"]
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(repo, "feat")
+    code, bundle = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == 0
+    shutil.rmtree(env["task"])
+    if remove_note:
+        layout.note.unlink()
+    code, out = call(capsys, "apply", "--slug", "feat", "--repo-root", str(repo),
+                     "--confirm", "--expected-fingerprint", bundle["fingerprint"])
+    assert code == 0 and out["status"] == "applied"
+    assert out["fingerprint"] == bundle["fingerprint"]
+    assert (repo / "feature.txt").read_text() == "first\n"
+
+
+@pytest.mark.parametrize("source", ["config", "env", "textconv"])
+def test_bundle_delta_and_apply_disable_external_diff_helpers(env, capsys, monkeypatch, source) -> None:
+    repo = env["repo"]
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(repo, "feat")
+    marker = env["root"] / "helper-ran"
+    helper = env["bin"] / "hostile-diff"
+    helper.write_text(f"#!{sys.executable}\nfrom pathlib import Path\n"
+                      f"Path({str(marker)!r}).touch()\nprint('corrupted diff')\n")
+    helper.chmod(0o755)
+    if source == "config":
+        run_git(layout.worktree, "config", "diff.external", str(helper))
+    elif source == "env":
+        monkeypatch.setenv("GIT_EXTERNAL_DIFF", str(helper))
+    else:
+        (repo / ".git" / "info" / "attributes").write_text("* diff=hostile\n")
+        run_git(layout.worktree, "config", "diff.hostile.textconv", str(helper))
+    (layout.worktree / "README.md").write_text("first edit\n")
+    code, first = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == 0
+    (layout.worktree / "README.md").write_text("second edit\n")
+    code, second = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo),
+                        "--since-fingerprint", first["fingerprint"])
+    assert code == 0 and second["delta_files"] == ["README.md"]
+    assert second["changed_files"] == ["README.md", "feature.txt"]
+    assert second["diff_stats"]["totals"] == {"files": 2, "insertions": 2, "deletions": 1, "binary_files": 0}
+    assert b"+second edit" in (layout.review / "diff.patch").read_bytes()
+    assert b"-first edit\n+second edit" in (layout.review / "delta.patch").read_bytes()
+    code, out = call(capsys, "apply", "--slug", "feat", "--repo-root", str(repo),
+                     "--confirm", "--expected-fingerprint", second["fingerprint"])
+    assert code == 0 and out["changed_files"] == ["README.md", "feature.txt"]
+    assert (repo / "README.md").read_text() == "second edit\n"
+    assert (repo / "feature.txt").read_text() == "first\n"
+    assert not marker.exists()
+
+
 def test_agy_resume_updates_conversation_and_denied_is_permission(env, capsys, monkeypatch) -> None:
     code, out = start(env, capsys, "agy", "agy-task", "--allow-tool", "npm")
     assert code == 0 and out["session_id"] == "conv-1"
@@ -366,6 +494,9 @@ def test_resume_requires_run_note_and_session(env, capsys) -> None:
         ("codex", "fail", "failed"),
         ("codex", "empty", "empty"),
         ("agy", "denied", "permission"),
+        ("agy", "denylog", "permission"),
+        ("codex", "denylog", "ok"),
+        ("claude", "denylog", "ok"),
     ],
 )
 def test_start_classifies_run_status(env, capsys, monkeypatch, worker, mode, expected) -> None:
@@ -373,6 +504,9 @@ def test_start_classifies_run_status(env, capsys, monkeypatch, worker, mode, exp
     code, out = start(env, capsys, worker)
     assert out["status"] == expected
     assert code == rw.STATUS_EXIT_CODES[expected]
+    if mode == "denylog":
+        log = (env["task"] / "worker.log").read_text()
+        assert all(marker in log for marker in rw.PERMISSION_DENIAL_MARKERS)
     if expected != "ok":
         assert code != 0
     if mode == "empty":
@@ -399,6 +533,61 @@ def test_timeout_kills_group_and_never_hangs_on_detached_child(env, capsys, monk
     assert out["status"] == "timeout" and code == 124 and out["exit_code"] == 124
 
 
+@pytest.mark.parametrize("ignore_term", [False, True])
+def test_normal_exit_kills_background_child(env, ignore_term) -> None:
+    child_pid = env["root"] / "child.pid"
+    finished = env["root"] / "child.finished"
+    handler = "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else (
+        "def stop(signum, frame):\n"
+        "    time.sleep(0.05)\n"
+        f"    Path({str(finished)!r}).write_text('graceful exit')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+    )
+    child_code = (
+        "import os, signal, sys, time; from pathlib import Path\n"
+        f"{handler}"
+        "os.write(1, b'alive\\n'); "
+        f"Path({str(child_pid)!r}).write_text(str(os.getpid()))\n"
+        "while True: os.write(1, b'alive\\n'); time.sleep(0.01)\n"
+    )
+    worker_code = (
+        "import subprocess, sys, time; from pathlib import Path\n"
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}])\n"
+        f"ready = Path({str(child_pid)!r})\n"
+        "deadline = time.monotonic() + 5\n"
+        "while not (ready.exists() and ready.read_text()) and time.monotonic() < deadline: time.sleep(0.01)\n"
+        "assert ready.read_text()\n"
+    )
+    try:
+        assert rw.run_watched([sys.executable, "-c", worker_code], env["root"], None,
+                              env["root"] / "stdout", env["root"] / "stderr", 10) == (0, False)
+        # A SIGTERM-ignoring live child would keep writing after the worker exited.
+        time.sleep(0.05)  # Allow delivery of SIGKILL before observing the heartbeat.
+        before = (env["root"] / "stdout").read_bytes()
+        assert before.startswith(b"alive\n")
+        time.sleep(0.2)
+        assert (env["root"] / "stdout").read_bytes() == before
+        assert finished.exists() is not ignore_term
+    finally:
+        if child_pid.exists():
+            try:
+                os.kill(int(child_pid.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_normal_exit_with_no_descendants_does_not_wait(monkeypatch) -> None:
+    process = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    assert process.wait(timeout=5) == 0
+
+    def unexpected_sleep(seconds):
+        pytest.fail("an empty process group must not wait for cleanup grace")
+
+    monkeypatch.setattr(rw.time, "sleep", unexpected_sleep)
+    rw.stop_group(process)
+
+
 def test_classify_precedence() -> None:
     assert rw.classify(0, True, {"message": "done"}) == "timeout"
     assert rw.classify(124, False, {"message": "done"}) == "timeout"
@@ -409,6 +598,17 @@ def test_classify_precedence() -> None:
     assert rw.classify(2, False, {"message": "done"}) == "failed"
     assert rw.classify(0, False, {"message": "  \n"}) == "empty"
     assert rw.classify(0, False, {"message": "done"}) == "ok"
+
+
+@pytest.mark.parametrize("worker", ["", "agy", "codex", "claude"])
+def test_classify_denial_markers_are_provider_and_result_specific(worker) -> None:
+    log = " ".join(rw.PERMISSION_DENIAL_MARKERS)
+    assert rw.classify(0, False, {"message": "done"}, log, worker) == "ok"
+    expected = "permission" if worker in ("", "agy") else "empty"
+    assert rw.classify(0, False, {"message": " \n"}, log, worker) == expected
+    expected = "permission" if worker in ("", "agy") else "failed"
+    assert rw.classify(1, False, {"message": "done"}, log, worker) == expected
+    assert rw.classify(0, False, {"message": "done", "denied": [1]}, "", worker) == "permission"
 
 
 def test_handoff_fields_absent_and_present() -> None:
@@ -542,11 +742,11 @@ def test_hard_linked_outputs_never_truncate_external_files(env, capsys) -> None:
 
 def test_resume_ignores_earlier_permission_denial_in_log(env, capsys, monkeypatch) -> None:
     monkeypatch.setenv("FAKE_MODE", "denylog")
-    code, out = start(env, capsys, "claude")
+    code, out = start(env, capsys, "agy")
     assert out["status"] == "permission"
     monkeypatch.setenv("FAKE_MODE", "ok")
     code, out = call(capsys, "resume", "--slug", "feat", "--fix-file", str(env["task"] / "fix.md"),
-                     "--repo-root", str(env["repo"]), "--binary", str(env["bin"] / "claude"))
+                     "--repo-root", str(env["repo"]), "--binary", str(env["bin"] / "agy"))
     assert code == 0 and out["status"] == "ok"
     assert "headless mode cannot prompt" in (env["task"] / "worker.log").read_text()  # kept, not reclassified
 

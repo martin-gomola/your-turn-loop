@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import os
+import signal
 import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -470,6 +475,7 @@ def test_main_code_review_mode_sends_focus_and_writes_review_and_raw_log(
         'prompt=$(cat)\n'
         'case "$prompt" in *"Do not run tests, builds"*) ;; *) exit 4 ;; esac\n'
         'echo "1. Minor: parser.py:3 rename."\n'
+        'echo "Not checked: none."\n'
         'echo "progress noise" >&2\n',
         encoding="utf-8",
     )
@@ -528,7 +534,7 @@ def test_retry_repeats_prompt_only_when_the_session_is_stateless(
     monkeypatch.setenv("PATH", f"{binary_dir}{os.pathsep}{os.environ['PATH']}")
     calls: list[tuple[list[str], str | None]] = []
 
-    def fake_run_once(command, repo_root, timeout_seconds, provider="", prompt_stdin=None):
+    def fake_run_once(command, repo_root, timeout_seconds, provider="", prompt_stdin=None, mode="opinion"):
         calls.append((command, prompt_stdin))
         status = first_status if len(calls) == 1 else "ok"
         return {
@@ -635,3 +641,328 @@ def test_codex_metrics_reports_wall_seconds_and_null_usage(
     assert all(metrics[k] is None for k in run_advisor.METRIC_FIELDS)
     review = Path(payload["artifact"]).read_text(encoding="utf-8")
     assert "Wall seconds:" in review and "Cost (USD):" not in review and "Tokens:" not in review
+
+
+def _main_test_args(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider="codex", script=""):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text(".second-opinion/\n", encoding="utf-8")
+    source = tmp_path / "task.txt"
+    source.write_text("Review target.py", encoding="utf-8")
+    binary = tmp_path / "fake-advisor"
+    binary.write_text(f"#!{sys.executable}\n" + script, encoding="utf-8")
+    binary.chmod(0o755)
+    monkeypatch.setattr(run_advisor.shutil, "which", lambda _: str(binary))
+    return ["--provider", provider, "--repo-root", str(tmp_path), "--task-file", str(source),
+            "--prompt-file", str(source), "--timeout-seconds", "10"]
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+def test_successful_other_provider_denial_text_does_not_retry(tmp_path, monkeypatch, capsys, provider):
+    stderr = " ".join(run_advisor.PERMISSION_DENIAL_MARKERS)
+    answer = "Assessment: no defects."
+    output = json.dumps({"result": answer}) if provider == "claude" else answer
+    args = _main_test_args(
+        tmp_path, monkeypatch, provider,
+        f"import sys\nsys.stdin.read()\nprint({output!r})\nprint({stderr!r}, file=sys.stderr)\n",
+    )
+    assert run_advisor.classify_result(0, answer, stderr, False, provider) == "ok"
+    assert run_advisor.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["attempts"] == 1
+
+
+@pytest.mark.parametrize(
+    ("provider", "returncode", "stdout", "expected"),
+    [("gemini", 0, "", "permission"), ("gemini", 1, "partial", "permission"),
+     ("gemini", 0, "completed", "ok"), ("codex", 1, "", "failed"),
+     ("claude", 0, "", "empty")],
+)
+def test_permission_detection_is_scoped(provider, returncode, stdout, expected):
+    assert run_advisor.classify_result(
+        returncode, stdout, " ".join(run_advisor.PERMISSION_DENIAL_MARKERS), False, provider,
+    ) == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "mode"),
+    [("Review context. " * 160 + "Shall I proceed?", "opinion"),
+     ("I will inspect the target files and report findings next.", "opinion"),
+     ("Finding: target.py:7 drops the last row.", "code-review")],
+)
+def test_incomplete_review_triggers_only_one_protocol_retry(tmp_path, monkeypatch, capsys, answer, mode):
+    prompts = tmp_path / "prompts.jsonl"
+    args = _main_test_args(
+        tmp_path, monkeypatch,
+        script=(f"import sys, json\nwith open({str(prompts)!r}, 'a') as log:\n"
+                "    log.write(json.dumps(sys.stdin.read()) + '\\n')\n"
+                f"print({answer!r})\n"),
+    ) + ["--mode", mode]
+    assert run_advisor.classify_result(0, answer, "", False, "codex", mode) == "protocol"
+    assert run_advisor.main(args) == 66
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "protocol" and payload["attempts"] == 2
+    sent = [json.loads(line) for line in prompts.read_text().splitlines()]
+    assert len(sent) == 2 and sent[1].startswith("Protocol correction:")
+    if mode == "code-review":
+        assert "Not checked:" in sent[1].split("\n\n")[0]
+    raw = Path(payload["raw_log"]).read_text()
+    assert raw.count("Status: `protocol`") == 2
+
+
+@pytest.mark.parametrize("answer", [
+    "I will review context later. Finding: target.py:7 drops a row.",
+    "I will inspect more context later. Assessment: no defects.",
+    "No findings. NOT CHECKED: none.",
+])
+def test_completed_assessment_is_not_a_plan_only_preamble(answer):
+    assert run_advisor.classify_result(0, answer, "", False) == "ok"
+    assert run_advisor.classify_result(0, "No defects. NOT CHECKED: none.", "", False,
+                                       "codex", "code-review") == "ok"
+
+
+@pytest.mark.parametrize("ending", ["**Not checked**: none", "## Not checked"])
+def test_code_review_accepts_markdown_verification_gaps(ending):
+    assert run_advisor.classify_result(
+        0, f"Assessment: no defects.\n\n{ending}", "", False, "codex", "code-review",
+    ) == "ok"
+
+
+@pytest.mark.parametrize("answer", [
+    "Here is my plan: 1. split the parser 2. cache results",
+    "Here is my plan:\nStep 1: split the parser\nStep 2: cache results",
+    "Use option A; I'll review B if you share its config",
+    "Assessment: use option A.\n" + "Context. " * 20 + "I'll review B later.",
+])
+def test_opinion_accepts_concrete_plans_and_follow_up_offers(answer):
+    assert run_advisor.classify_result(0, answer, "", False, "codex", "opinion") == "ok"
+
+
+@pytest.mark.parametrize("answer", [
+    "Here is my plan: I will inspect the target files and report findings next.",
+    "# I'll inspect the target files and report findings next.",
+])
+def test_opening_plan_without_assessment_remains_protocol(answer):
+    assert run_advisor.classify_result(0, answer, "", False, "codex", "opinion") == "protocol"
+
+
+def test_code_review_numbered_plan_still_requires_completed_review():
+    assert run_advisor.classify_result(
+        0, "Here is my plan: 1. inspect parser 2. review callers\nNot checked: none.",
+        "", False, "codex", "code-review",
+    ) == "protocol"
+
+
+@pytest.mark.parametrize("ending", [
+    "Please confirm the macOS behavior before merging.",
+    "Once you confirm the platform version, rerun the integration test.",
+])
+def test_long_review_accepts_verification_advice(ending):
+    answer = "Finding: parser.py:7 drops the last row. " * 60 + ending
+    assert len(answer) > 2_000
+    assert run_advisor.classify_result(0, answer, "", False, "codex") == "ok"
+
+
+@pytest.mark.parametrize("ending", run_advisor.PROTOCOL_MARKERS)
+def test_short_confirmation_markers_still_require_protocol_correction(ending):
+    assert run_advisor.classify_result(0, ending, "", False) == "protocol"
+
+
+@pytest.mark.parametrize("status", ["protocol", "permission"])
+@pytest.mark.parametrize("elapsed", [3.4, 5.0, 5.1, 9.8, 10.0, 10.1])
+def test_retry_shares_monotonic_deadline(tmp_path, monkeypatch, capsys, status, elapsed):
+    args = _main_test_args(tmp_path, monkeypatch, "gemini")
+    clock = itertools.chain([100.0], itertools.repeat(100.0 + elapsed))
+    monkeypatch.setattr(run_advisor.time, "monotonic", lambda: next(clock))
+    calls = []
+
+    def fake_run(command, repo_root, timeout_seconds, provider="", prompt_stdin=None, mode="opinion"):
+        calls.append((command, timeout_seconds))
+        return {"status": status if len(calls) == 1 else "ok", "returncode": 0,
+                "stdout": "Review", "stderr": "", "session_id": None,
+                "wall_seconds": 0.25 if len(calls) == 1 else 0.75, "usage": {}}
+
+    monkeypatch.setattr(run_advisor, "run_once", fake_run)
+    retry_expected = elapsed <= 5
+    expected = 0 if retry_expected else run_advisor.STATUS_EXIT_CODES[status]
+    assert run_advisor.main(args) == expected
+    payload = json.loads(capsys.readouterr().out)
+    assert calls[0][1] == 10
+    assert len(calls) == payload["attempts"] == (2 if retry_expected else 1)
+    raw = Path(payload["raw_log"]).read_text()
+    assert "## Attempt 1\n\nStatus:" in raw and "Wall seconds: `0.25`" in raw
+    if retry_expected:
+        command, timeout = calls[1]
+        assert timeout == pytest.approx(10 - elapsed)
+        assert command[command.index("--print-timeout") + 1] == f"{run_advisor.math.ceil(10 - elapsed)}s"
+        assert "## Attempt 2\n\nStatus:" in raw and "Wall seconds: `0.75`" in raw
+
+
+def _wait_for_stopped(pid):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        # Linux containers may leave an orphan zombie until their init reaps it.
+        status = Path(f"/proc/{pid}/stat")
+        try:
+            if status.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return
+        except FileNotFoundError:
+            pass
+        time.sleep(0.02)
+    pytest.fail(f"descendant {pid} survived group cleanup")
+
+
+@pytest.mark.parametrize("escape_group", [False, True])
+def test_timeout_with_grandchild_holding_pipes_is_bounded(tmp_path, escape_group):
+    pid_file = tmp_path / "grandchild.pid"
+    child_code = (
+        "import os, signal, time\n"
+        + ("os.setsid()\n" if escape_group else "")
+        + "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        + f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        + "print('grandchild output', flush=True)\ntime.sleep(30)\n"
+    )
+    script = ("import subprocess, sys, time\n"
+              f"subprocess.Popen([sys.executable, '-c', {child_code!r}])\n"
+              "time.sleep(30)\n")
+    started = time.monotonic()
+    try:
+        result = run_advisor.run_once([sys.executable, "-c", script], tmp_path, 0.5)
+        assert result["status"] == "timeout" and result["returncode"] == 124
+        assert time.monotonic() - started < 5.5  # Includes the 1.5 s timeout grace and 2 s drain.
+        assert "grandchild output" in result["stdout"]
+        if not escape_group:
+            _wait_for_stopped(int(pid_file.read_text()))
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_timeout_allows_graceful_shutdown_before_killing_group(tmp_path):
+    script = (
+        "import signal, time\n"
+        "def shutdown(*args):\n"
+        "    time.sleep(0.6)\n"
+        "    print('graceful cleanup completed', flush=True)\n"
+        "    raise SystemExit(0)\n"
+        "signal.signal(signal.SIGTERM, shutdown)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    result = run_advisor.run_once([sys.executable, "-c", script], tmp_path, 0.5)
+    assert result["status"] == "timeout"
+    assert "graceful cleanup completed" in result["stdout"]
+
+
+def test_normal_group_cleanup_uses_short_grace_and_skips_absent_group(monkeypatch):
+    now = [0.0]
+    signals = []
+    monkeypatch.setattr(run_advisor.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(run_advisor.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(run_advisor.os, "killpg", lambda pid, sig: signals.append(sig))
+    run_advisor._stop_process_group(1234)
+    assert signals[0] == signal.SIGTERM and signals[-1] == signal.SIGKILL
+    assert 0.2 <= now[0] < 0.25
+
+    def absent_group(pid, sig):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(run_advisor.os, "killpg", absent_group)
+    before = now[0]
+    run_advisor._stop_process_group(1234)
+    assert now[0] == before
+
+
+def test_normal_exit_cleans_background_descendant(tmp_path):
+    pid_file = tmp_path / "background.pid"
+    child_code = (
+        "import os, signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\ntime.sleep(30)\n"
+    )
+    script = (
+        "import subprocess, sys, time\nfrom pathlib import Path\n"
+        f"child = subprocess.Popen([sys.executable, '-c', {child_code!r}], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"while not Path({str(pid_file)!r}).exists(): time.sleep(0.01)\n"
+        "print('Assessment: done.', flush=True)\n"
+    )
+    try:
+        result = run_advisor.run_once([sys.executable, "-c", script], tmp_path, 3)
+        assert result["status"] == "ok"
+        _wait_for_stopped(int(pid_file.read_text()))
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def _write_review(candidate, answer="Assessment: done."):
+    return run_advisor.write_artifact(
+        candidate, "Task", "codex", "Prompt", ["codex"],
+        [{"status": "ok", "returncode": 0, "stdout": answer, "stderr": "",
+          "session_id": None, "wall_seconds": 1.25, "usage": {}}],
+    )
+
+
+@pytest.mark.parametrize("member", ["directory", "review", "log"])
+def test_artifact_symlinks_are_refused(tmp_path, member):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "sentinel"
+    sentinel.write_text("untouched")
+    directory = tmp_path / ".second-opinion"
+    if member == "directory":
+        directory.symlink_to(outside, target_is_directory=True)
+    else:
+        directory.mkdir()
+        (directory / ("review.md" if member == "review" else "review.log")).symlink_to(sentinel)
+    with pytest.raises(run_advisor.AdvisorError, match="symlink"):
+        _write_review(directory / "review.md")
+    assert sentinel.read_text() == "untouched"
+    assert sorted(p.name for p in outside.iterdir()) == ["sentinel"]
+    if member == "log":
+        assert not (directory / "review.md").exists()
+
+
+def test_concurrent_artifact_pairs_preserve_existing_files(tmp_path):
+    directory = tmp_path / ".second-opinion"
+    directory.mkdir()
+    (directory / "review.md").write_text("existing review")
+    (directory / "review-2.log").write_text("existing log")
+    candidate = directory / "review.md"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pairs = list(pool.map(lambda i: _write_review(candidate, f"Answer {i}"), range(16)))
+    assert len({path for path, _ in pairs}) == 16
+    for i, (path, log) in enumerate(pairs):
+        assert f"Answer {i}" in path.read_text() and f"Answer {i}" in log.read_text()
+        assert path.with_suffix(".log") == log
+        assert "Wall seconds: `1.25`" in log.read_text()
+    assert (directory / "review.md").read_text() == "existing review"
+    assert (directory / "review-2.log").read_text() == "existing log"
+    assert not list(directory.glob(".advisor-*"))
+
+
+def test_publishing_refuses_replaced_reservation(tmp_path, monkeypatch):
+    original = run_advisor.tempfile.mkstemp
+    target = tmp_path / "target"
+    target.write_text("untouched")
+
+    def replace_reservation(*args, **kwargs):
+        result = original(*args, **kwargs)
+        destination = tmp_path / ".second-opinion" / "review.log"
+        destination.unlink()
+        destination.symlink_to(target)
+        return result
+
+    monkeypatch.setattr(run_advisor.tempfile, "mkstemp", replace_reservation)
+    with pytest.raises(run_advisor.AdvisorError, match="reservation changed"):
+        _write_review(tmp_path / ".second-opinion" / "review.md")
+    assert target.read_text() == "untouched"
+    assert not list((tmp_path / ".second-opinion").glob(".advisor-*"))

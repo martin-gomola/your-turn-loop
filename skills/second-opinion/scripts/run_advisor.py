@@ -11,9 +11,12 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -32,6 +35,9 @@ PROTOCOL_MARKERS = (
     "please confirm",
     "once you confirm",
     "waiting for confirmation",
+)
+BLOCKING_PROTOCOL_MARKERS = tuple(
+    marker for marker in PROTOCOL_MARKERS if marker not in ("please confirm", "once you confirm")
 )
 PERMISSION_DENIAL_MARKERS = (
     'required the "command" permission',
@@ -68,7 +74,8 @@ CODE_REVIEW_FOCUS = (
     "Review scope: the diff and the code it directly touches. Read connected callers, tests or "
     "config only where a signature, return value or behavior changes. Do not run tests, builds, "
     "linters or installs; the caller reports its own check results. Return your findings once "
-    "the diff is covered."
+    "the diff is covered. End with a Not checked: line naming relevant verification gaps, "
+    "or Not checked: none."
 )
 MODES = ("opinion", "code-review")
 
@@ -80,11 +87,15 @@ def with_completion_authority(prompt: str, provider: str = "", mode: str = "opin
     return f"{prefix}\n\n{prompt.strip()}"
 
 
-def classify_result(returncode: int, stdout: str, stderr: str, timed_out: bool) -> str:
+def classify_result(
+    returncode: int, stdout: str, stderr: str, timed_out: bool,
+    provider: str = "", mode: str = "opinion",
+) -> str:
     if timed_out:
         return "timeout"
     lowered_stderr = stderr.lower()
-    if all(marker in lowered_stderr for marker in PERMISSION_DENIAL_MARKERS):
+    if (provider in ("", "gemini") and (returncode != 0 or not stdout.strip())
+            and all(marker in lowered_stderr for marker in PERMISSION_DENIAL_MARKERS)):
         return "permission"
     if returncode != 0:
         return "failed"
@@ -92,8 +103,26 @@ def classify_result(returncode: int, stdout: str, stderr: str, timed_out: bool) 
     if not normalized:
         return "empty"
     lowered = normalized.lower()
-    if len(normalized) <= 2_000 and any(
-        marker in lowered for marker in PROTOCOL_MARKERS
+    confirmation_text = lowered if len(normalized) <= 2_000 else lowered[-600:]
+    markers = PROTOCOL_MARKERS if len(normalized) <= 2_000 else BLOCKING_PROTOCOL_MARKERS
+    if any(marker in confirmation_text for marker in markers):
+        return "protocol"
+    opening_plan = re.match(
+        r"[\s#*>_`-]*(i will inspect|i'll inspect|i will review|i'll review|here is my plan)\b",
+        lowered[:120],
+    )
+    numbered_steps = re.search(r"(?:^|\s)(?:\d+[.)]\s+\S|step\s+\d+\b)", lowered)
+    plan_only = len(normalized) < 1_000 and opening_plan and (
+        opening_plan.group(1) != "here is my plan" or mode == "code-review" or not numbered_steps
+    )
+    assessment = re.search(
+        r"\b(finding[s]?\s*:|assessment\s*:|no (?:material )?(?:issues|defects|findings)|"
+        r"(?:critical|important|minor)\s*:)|\b[\w./-]+\.[a-z]+:\d+", lowered,
+    )
+    if plan_only and not assessment:
+        return "protocol"
+    if mode == "code-review" and not re.search(
+        r"\bnot checked\b(?:\W{0,4}:|\s*$)", lowered, re.MULTILINE,
     ):
         return "protocol"
     return "ok"
@@ -178,6 +207,8 @@ def require_repo_root(repo_root: Path) -> Path:
 
 
 def require_ignored_artifact(repo_root: Path, candidate: Path) -> None:
+    if (repo_root / ".second-opinion").is_symlink() or candidate.is_symlink():
+        raise AdvisorError(f"symlink artifact path refused: {candidate}")
     try:
         relative = candidate.resolve().relative_to(repo_root.resolve())
     except ValueError as exc:
@@ -251,12 +282,26 @@ def parse_claude_json(stdout: str) -> tuple[str, str | None, bool, bool, dict[st
     return str(data.get("result") or ""), data.get("session_id"), data.get("is_error") is True, refused, parsed_usage
 
 
+def _stop_process_group(pid: int, grace_seconds: float = 0.2) -> None:
+    """Terminate remaining group members, including children of an exited CLI."""
+    try:
+        os.killpg(pid, signal.SIGTERM)
+        deadline = time.monotonic() + grace_seconds
+        while time.monotonic() < deadline:
+            os.killpg(pid, 0)
+            time.sleep(0.02)
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def run_once(
     command: list[str],
     repo_root: Path,
-    timeout_seconds: int,
+    timeout_seconds: float | int,
     provider: str = "",
     prompt_stdin: str | None = None,
+    mode: str = "opinion",
 ) -> dict[str, object]:
     # Own process group and bounded stdin: a timeout kills the CLI and every child it
     # started, and the CLI can never block waiting for terminal input.
@@ -274,12 +319,21 @@ def run_once(
         stdout, stderr = process.communicate(input=prompt_stdin, timeout=timeout_seconds)
         timed_out = False
         returncode = process.returncode
-    except subprocess.TimeoutExpired:
+        _stop_process_group(process.pid)
+    except subprocess.TimeoutExpired as initial:
+        _stop_process_group(process.pid, grace_seconds=1.5)
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        stdout, stderr = process.communicate()
+            stdout, stderr = process.communicate(timeout=2)
+        except subprocess.TimeoutExpired as drain:
+            stdout, stderr = drain.output or initial.output, drain.stderr or initial.stderr
+            # An escaped descendant may still own a pipe; never wait for its EOF.
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
         stdout, stderr = _text(stdout), _text(stderr)
         timed_out = True
         returncode = 124
@@ -289,7 +343,7 @@ def run_once(
     usage: dict[str, int | float | None] = {key: None for key in METRIC_FIELDS}
     if provider == "claude":
         stdout, session_id, is_error, refused, usage = parse_claude_json(stdout)
-    status = classify_result(returncode, stdout, stderr, timed_out)
+    status = classify_result(returncode, stdout, stderr, timed_out, provider, mode)
     if refused and status != "timeout":
         status = "refusal"
     elif is_error and status != "timeout":
@@ -330,12 +384,95 @@ def raw_log_path(artifact: Path) -> Path:
     return artifact.with_suffix(".log")
 
 
-def _unique_artifact(candidate: Path) -> Path:
+def _verify_directory(candidate: Path, directory_fd: int) -> None:
+    parent = candidate.parent
+    current = parent.stat(follow_symlinks=False)
+    opened = os.fstat(directory_fd)
+    if (parent.name != ".second-opinion" or parent.is_symlink()
+            or parent.resolve().parent != parent.parent.resolve()
+            or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)):
+        raise AdvisorError(f"unsafe artifact directory: {parent}")
+
+
+@contextmanager
+def _artifact_directory(candidate: Path):
+    parent = candidate.parent
+    if parent.is_symlink():
+        raise AdvisorError(f"symlink artifact directory refused: {parent}")
+    parent.mkdir(exist_ok=True)
+    directory_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _verify_directory(candidate, directory_fd)
+        yield directory_fd
+    finally:
+        os.close(directory_fd)
+
+
+def _same_file(directory_fd: int, name: str, identity: os.stat_result) -> bool:
+    try:
+        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino)
+
+
+def _reserve_artifact(candidate: Path, directory_fd: int) -> tuple[Path, dict[str, os.stat_result]]:
     for suffix in range(1, 1_000):
         alternate = candidate if suffix == 1 else candidate.with_name(f"{candidate.stem}-{suffix}{candidate.suffix}")
-        if not alternate.exists() and not raw_log_path(alternate).exists():
-            return alternate
+        reserved: dict[str, os.stat_result] = {}
+        try:
+            for member in (alternate, raw_log_path(alternate)):
+                try:
+                    fd = os.open(
+                        member.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600, dir_fd=directory_fd,
+                    )
+                except FileExistsError:
+                    try:
+                        if stat.S_ISLNK(os.stat(member.name, dir_fd=directory_fd, follow_symlinks=False).st_mode):
+                            raise AdvisorError(f"symlink artifact path refused: {member}")
+                    except FileNotFoundError:
+                        pass  # Another allocator rolled back a partial reservation.
+                    break
+                try:
+                    reserved[member.name] = os.fstat(fd)
+                finally:
+                    os.close(fd)
+            else:
+                return alternate, reserved
+        finally:
+            if len(reserved) != 2:
+                for name, identity in reserved.items():
+                    if _same_file(directory_fd, name, identity):
+                        os.unlink(name, dir_fd=directory_fd)
     raise AdvisorError(f"could not allocate unique artifact path beside {candidate}")
+
+
+def _unique_artifact(candidate: Path) -> Path:
+    """Reserve both names exclusively; retain the historical Path return value."""
+    with _artifact_directory(candidate) as directory_fd:
+        return _reserve_artifact(candidate, directory_fd)[0]
+
+
+def _atomic_write(path: Path, content: str, directory_fd: int, identity: os.stat_result) -> None:
+    _verify_directory(path, directory_fd)
+    fd, temporary = tempfile.mkstemp(prefix=".advisor-", dir=path.parent)
+    temporary_name = Path(temporary).name
+    temporary_identity = os.fstat(fd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            _verify_directory(path, directory_fd)
+            if not _same_file(directory_fd, temporary_name, temporary_identity):
+                raise AdvisorError(f"artifact temporary file changed: {path}")
+            output.write(content)
+        _verify_directory(path, directory_fd)
+        if (not _same_file(directory_fd, path.name, identity)
+                or not _same_file(directory_fd, temporary_name, temporary_identity)):
+            raise AdvisorError(f"artifact reservation changed: {path}")
+        os.replace(temporary_name, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    finally:
+        if _same_file(directory_fd, temporary_name, temporary_identity):
+            os.unlink(temporary_name, dir_fd=directory_fd)
 
 
 def _display_command(command: list[str]) -> str:
@@ -354,9 +491,24 @@ def write_artifact(
     metrics: dict[str, int | float | None] | None = None,
 ) -> tuple[Path, Path]:
     """Write the readable review (.md) and the raw prompt, command and attempt output (.log) beside it."""
-    path = _unique_artifact(candidate)
+    with _artifact_directory(candidate) as directory_fd:
+        path, reserved = _reserve_artifact(candidate, directory_fd)
+        try:
+            return _write_reserved_artifact(
+                path, task, provider, prompt, command, attempts, metrics, directory_fd, reserved,
+            )
+        finally:
+            for name, identity in reserved.items():
+                if _same_file(directory_fd, name, identity):
+                    os.unlink(name, dir_fd=directory_fd)
+
+
+def _write_reserved_artifact(
+    path: Path, task: str, provider: str, prompt: str, command: list[str],
+    attempts: list[dict[str, object]], metrics: dict[str, int | float | None] | None,
+    directory_fd: int, reserved: dict[str, os.stat_result],
+) -> tuple[Path, Path]:
     log_path = raw_log_path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     final = attempts[-1]
     summary_metrics = metrics if metrics is not None else aggregate_metrics(attempts)
     token_parts = [
@@ -436,6 +588,7 @@ def write_artifact(
                 "",
                 f"Status: `{attempt['status']}`",
                 f"Exit status: `{attempt['returncode']}`",
+                f"Wall seconds: `{attempt.get('wall_seconds', 0.0)}`",
                 "",
                 "### Raw stdout",
                 "",
@@ -450,8 +603,8 @@ def write_artifact(
                 "`````",
             ]
         )
-    log_path.write_text("\n".join(sections).rstrip() + "\n", encoding="utf-8")
-    path.write_text("\n".join(review).rstrip() + "\n", encoding="utf-8")
+    _atomic_write(log_path, "\n".join(sections).rstrip() + "\n", directory_fd, reserved[log_path.name])
+    _atomic_write(path, "\n".join(review).rstrip() + "\n", directory_fd, reserved[path.name])
     return path, log_path
 
 
@@ -508,30 +661,22 @@ def main(argv: list[str] | None = None) -> int:
             args.effort,
         )
         prompt_stdin = None if args.provider == "gemini" else final_prompt
+        deadline = time.monotonic() + args.timeout_seconds
         attempts = [
-            run_once(command, repo_root, args.timeout_seconds, args.provider, prompt_stdin)
+            run_once(command, repo_root, args.timeout_seconds, args.provider, prompt_stdin, args.mode)
         ]
         # A retry continues the same conversation, so the caller ends up with one session id.
         session = attempts[-1]["session_id"] or args.resume
         # A resumed Claude session already holds the original prompt; stateless retries need it again.
         original = "" if args.provider == "claude" and session else "\n\n" + final_prompt
+        retry_prompt = None
         if attempts[-1]["status"] == "protocol" and args.protocol_retries == 1:
             retry_prompt = (
                 "Protocol correction: return the completed read-only review now. "
-                "Do not ask questions or request confirmation." + original
-            )
-            command = build_command(
-                args.provider,
-                binary,
-                args.timeout_seconds,
-                retry_prompt,
-                session,
-                args.model,
-                args.effort,
-            )
-            retry_stdin = None if args.provider == "gemini" else retry_prompt
-            attempts.append(
-                run_once(command, repo_root, args.timeout_seconds, args.provider, retry_stdin)
+                "Do not ask questions or request confirmation."
+                + (" End with a Not checked: line naming verification gaps, or Not checked: none."
+                   if args.mode == "code-review" else "")
+                + original
             )
         elif attempts[-1]["status"] == "permission":
             retry_prompt = (
@@ -541,10 +686,12 @@ def main(argv: list[str] | None = None) -> int:
                 "instead of invoking a command. Do not modify permission settings and do not use "
                 "a dangerous permission bypass." + original
             )
+        remaining = deadline - time.monotonic()
+        if retry_prompt is not None and remaining >= 5:
             command = build_command(
                 args.provider,
                 binary,
-                args.timeout_seconds,
+                max(1, int(math.ceil(remaining))),
                 retry_prompt,
                 session,
                 args.model,
@@ -552,7 +699,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             retry_stdin = None if args.provider == "gemini" else retry_prompt
             attempts.append(
-                run_once(command, repo_root, args.timeout_seconds, args.provider, retry_stdin)
+                run_once(command, repo_root, remaining, args.provider, retry_stdin, args.mode)
             )
 
         metrics = aggregate_metrics(attempts)

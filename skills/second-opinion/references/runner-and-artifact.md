@@ -32,17 +32,19 @@ The runner prints a JSON result and returns one of these statuses:
 - `ok`: completed non-empty response.
 - `timeout`: the bounded execution expired; partial output is preserved.
 - `empty`: the CLI exited successfully without a response.
-- `protocol`: the response only requested confirmation or permission.
-- `permission`: Antigravity auto-denied a command because headless mode could not prompt.
+- `protocol`: a confirmation request, a short opening plan-only preamble, or a code review missing the case-insensitive `Not checked` marker (plain text, bold label or Markdown heading). Replies over 2,000 characters are checked for blocking confirmation questions in their trailing 600 characters, excluding verification advice such as "please confirm" or "once you confirm". Opinion-mode numbered plans are accepted. Code reviews must end with verification gaps or `Not checked: none`.
+- `permission`: Antigravity auto-denied a command because headless mode could not prompt. Both denial markers must occur in stderr, with a non-zero exit or empty stdout, and provider `gemini` (or the legacy unspecified provider). Successful non-empty Claude and Codex answers are unaffected.
 - `refusal`: Claude's safety classifier declined the request (`stop_reason: "refusal"` in its JSON). A common benign cause is a prompt asking it to write out its internal reasoning; remove that and rerun only on the user's request.
 - `failed`: missing dependency, unsafe artifact path, non-zero CLI exit, or another execution failure.
 
 Recovery boundaries:
 
-- On `protocol`, the runner retries exactly once with a corrective non-interactive prefix. Do not answer the advisor's confirmation request.
+- On `protocol`, the runner retries at most once with a corrective non-interactive prefix and, in code-review mode, a `Not checked:` reminder. Do not answer the advisor's confirmation request.
 - For `gemini`, the runner asks for native read-only file tools and no terminal commands in the first prompt, because headless Antigravity denies commands.
-- On `permission`, the runner retries exactly once with a command-free correction: use native read-only file tools and supplied context, state uncertainty where evidence is unavailable, and return the completed opinion without requesting permissions. Recovery must not edit Antigravity settings, add allow rules, switch providers, drop sandbox mode, or use `--dangerously-skip-permissions`. If the retry is also permission-blocked, preserve both attempts, return `permission`, and report that an exact command grant requires explicit user authorization.
+- On `permission`, the runner retries at most once with a command-free correction: use native read-only file tools and supplied context, state uncertainty where evidence is unavailable, and return the completed opinion without requesting permissions. Recovery must not edit Antigravity settings, add allow rules, switch providers, drop sandbox mode, or use `--dangerously-skip-permissions`. If the retry is also permission-blocked, preserve both attempts, return `permission`, and report that an exact command grant requires explicit user authorization.
 - Do not retry `empty`, `timeout`, `refusal`, or `failed` automatically.
+- Attempt 1 and any retry share one monotonic timeout deadline. A retry gets only the remaining budget; fewer than 5 s remaining preserves Attempt 1 and its status without launching another process. Provider timeout flags round remaining seconds up; the runner enforces the exact remaining budget.
+- On timeout and normal exit, the runner cleans up lingering members of the CLI's process group with SIGTERM then SIGKILL, allowing about 1.5 s grace on timeout and 0.2 s on normal exit, and returning immediately when the group is gone. Pipe draining after timeout is bounded; escaped children holding pipes cannot block completion. Allow host Bash timeout headroom for cleanup and artifact writing: run in the background when supported, or if the foreground tool cap is at or below the runner's 600 s default, pass `--timeout-seconds` at least 30 s below that cap.
 
 ## Error Recovery
 
@@ -82,6 +84,8 @@ The raw log (`.log`, `raw_log` in the JSON reply) contains:
 
 1. Provider and final prompt
 2. Exact CLI command shape, excluding secrets
-3. Status, exit status, raw stdout and raw stderr of every attempt
+3. Status, exit status, wall seconds, raw stdout and raw stderr of every attempt
 
-Both names are allocated together, so a leftover file of either kind never pairs with a new run. `--mode code-review` adds a scope paragraph after the completion-authority prefix: the diff and the code it touches, connected code only where behavior changes, and no tests, builds, linters or installs. Preserve raw output verbatim. Clearly label any summary written by the current agent so it is not confused with the advisor's words.
+The runner refuses a symlinked `.second-opinion/` or artifact name and verifies directory containment. It reserves both names with exclusive, no-follow creation and `0600` permissions, rolling back a partial reservation on collision; concurrent runs and leftover files cannot overwrite or mix pairs. Each final file is published atomically from a temporary file with `0600` permissions in `.second-opinion/`, replacing only its verified reservation through the opened directory.
+
+`--mode code-review` adds a scope paragraph after the completion-authority prefix: the diff and the code it touches, connected code only where behavior changes, no tests, builds, linters or installs, and the required `Not checked:` ending. Preserve raw output verbatim. Clearly label any summary written by the current agent so it is not confused with the advisor's words.

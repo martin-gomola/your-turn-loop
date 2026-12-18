@@ -1,7 +1,7 @@
 ---
 name: second-opinion
 metadata:
-  version: "0.11.0"
+  version: "0.12.0"
 description: Asks Claude, Anthropic, Codex, OpenAI, Gemini, Google, or Antigravity through installed local CLIs and saves a repository-local audit artifact. Use for an explicitly requested external-model second opinion, critique, brainstorm, review, or research pass.
 ---
 
@@ -41,7 +41,7 @@ Include:
 3. The minimum local context needed to answer well.
 4. The expected output shape. Ask for concise, evidence-backed findings. Add no arbitrary word or token budget unless the user asks for a bound. Preserve the full raw output in the artifact.
 5. A requirement to separate evidence, inference, and uncertainty. Ask for conclusions with their evidence, not a written-out chain of reasoning. Some providers decline prompts that ask them to reproduce internal reasoning.
-6. For code or a diff, an instruction for the advisor: whenever a signature, return value or behavior changes, check connected code outside the diff (callers of changed functions, tests, config), not only the patch itself.
+6. For code or a diff, ask the advisor to check connected callers, tests and config where behavior changes, and what the layer below actually does. Scrutinize fallbacks that silently swallow failures. For deletions or dead-code claims, verify callers and compatibility obligations before recommending removal.
 7. The checks the caller already ran on the target, each with its exact command and result, labeled "reported by the author, not rerun". Ask the advisor to treat these as reported evidence. Ask the advisor to say if the target suggests a check is missing or would not cover the change.
 8. This completion-authority prefix:
 
@@ -72,7 +72,8 @@ python3 <skill-dir>/scripts/run_advisor.py \
   [--resume <session_id>]
 ```
 
-For a review of a diff or a `delegate-code` bundle, pass `--mode code-review`. The runner then tells the advisor to stay on the diff and the code it touches and not to run tests, builds or installs, which is what usually makes a review time out. Keep the 600 s default instead of a shorter timeout.
+For a review of a diff or a `delegate-code` bundle, pass `--mode code-review`. The runner then tells the advisor to stay on the diff and the code it touches and not to run tests, builds or installs, which is what usually makes a review time out. Keep the 600 s default when the host permits.
+Allow host Bash timeout headroom for cleanup and artifact writing: run in the background when supported, or if the foreground tool cap is at or below the runner's 600 s default, pass `--timeout-seconds` at least 30 s below that cap.
 
 Keep each provider's default model and effort unless the user names them or sets them in standing role preferences. Pass only flags supported by the installed CLI's `--help`. After the runner exits, remove only the temporary task and prompt files.
 
@@ -86,19 +87,19 @@ Every Claude result includes `session_id` in the runner's JSON and artifact. For
 
 For a review or critique, ask the advisor for a compact Markdown contract:
 
-- findings with file/source evidence, severity (`Critical`, `Important` or `Minor`), impact and suggested action;
+- findings with file/source evidence and severity (`Critical`, `Important` or `Minor`), framed as problem -> concrete impact -> smallest requested change, with explicit no-change boundaries;
 - findings numbered sequentially across severities, so the caller and user can refer to them by number;
 - uncertainties;
-- a `Not checked:` line naming anything relevant the advisor could not verify;
-- an overall assessment.
+- an overall assessment;
+- a final `Not checked:` line naming relevant verification gaps, or `Not checked: none`.
 
 If the target includes a task brief (such as a `delegate-code` diff), add a separate question. Ask whether each done criterion is met, not met, or cannot be verified from the diff. For brainstorming or research, adapt the fields to the deliverable.
 
 Define the severities in the prompt:
 
-- `Critical` applies only to data loss, a security hole, or an action taken without user approval. A concrete failure scenario backs it: the input or state, and what breaks.
-- `Important` is a real defect. A concrete defect case backs it: the input or state, and what breaks. A vague worry or style taste is never `Important`.
-- Wording, duplication and polish are `Minor`.
+- Ground severity in supported consequence, not wording or category: give the input or state and what breaks.
+- `Critical` requires a concrete scenario causing data loss, a security hole, or action without user approval.
+- `Important` requires a real defect with concrete impact; vague worries and style taste do not qualify. Wording, duplication and polish without a supported defect are `Minor`.
 
 The runner writes two files: the review (`artifact`, `.md`) with the status, action item and the final answer verbatim, and the raw log (`raw_log`, `.log`) with the prompt, command and every attempt's stdout and stderr. Read the review first; open the raw log only to diagnose a status other than `ok`. Return a short synthesis to the parent chat:
 

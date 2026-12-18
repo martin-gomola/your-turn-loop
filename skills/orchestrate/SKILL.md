@@ -1,7 +1,7 @@
 ---
 name: orchestrate
 metadata:
-  version: "0.6.0"
+  version: "0.6.1"
 description: Takes one goal with several parts, splits it into tasks, assigns a worker and reviewer among the local Codex, Claude Code and Antigravity CLIs and routes images, then runs the Your Turn Loop skills to the end without the user pasting between agents. Use when the user has a multi-task goal to coordinate across agents, names roles such as "worker codex, reviewer claude", or asks the agent to orchestrate. Avoid for a single brief, one read-only review, one delegation of one scoped task, an image alone, or work the current agent should do itself.
 ---
 
@@ -109,7 +109,13 @@ the order below matters, for the reason given.
    than a few lines and you have a reviewer, you may run one delta review in
    `--mode code-review` on the `delta.patch` that `delegate-code`'s
    `bundle --since-fingerprint` writes, not on the whole diff again. It is
-   one pass per correction, never a loop. If a worker repeats the same
+   one pass per correction, never a loop. Carry prior addressed, deferred and
+   refuted findings with evidence; reopen them if the correction touched
+   supporting code. Include pre-worker repo rules if the worker edited rules
+   files. Allow host Bash timeout headroom: run scripts in the background
+   when supported, or if the foreground tool cap is at or below the runner's
+   600 s default, pass `--timeout-seconds` at least 30 s below that cap.
+   If a worker repeats the same
    failure after a correction and you have a reviewer, run one bounded
    read-only diagnostic pass through `second-opinion` on the brief, diff and
    error output. Then stop and report to the user. Report the reviewer's
