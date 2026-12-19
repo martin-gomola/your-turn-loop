@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import importlib.util
 import itertools
 import json
@@ -949,20 +950,185 @@ def test_concurrent_artifact_pairs_preserve_existing_files(tmp_path):
     assert not list(directory.glob(".advisor-*"))
 
 
-def test_publishing_refuses_replaced_reservation(tmp_path, monkeypatch):
-    original = run_advisor.tempfile.mkstemp
+@pytest.mark.parametrize("member", ["review.md", "review.log"])
+def test_publishing_refuses_replaced_reservation(tmp_path, monkeypatch, member):
+    original = run_advisor.os.open
     target = tmp_path / "target"
     target.write_text("untouched")
 
     def replace_reservation(*args, **kwargs):
         result = original(*args, **kwargs)
-        destination = tmp_path / ".second-opinion" / "review.log"
-        destination.unlink()
-        destination.symlink_to(target)
+        if str(args[0]).startswith(".advisor-"):
+            destination = tmp_path / ".second-opinion" / member
+            destination.unlink()
+            destination.symlink_to(target)
         return result
 
-    monkeypatch.setattr(run_advisor.tempfile, "mkstemp", replace_reservation)
+    monkeypatch.setattr(run_advisor.os, "open", replace_reservation)
     with pytest.raises(run_advisor.AdvisorError, match="reservation changed"):
         _write_review(tmp_path / ".second-opinion" / "review.md")
     assert target.read_text() == "untouched"
     assert not list((tmp_path / ".second-opinion").glob(".advisor-*"))
+
+
+def test_atomic_temp_creation_uses_directory_fd_and_retries_collision(tmp_path, monkeypatch):
+    candidate = tmp_path / ".second-opinion" / "review.md"
+    original = run_advisor.os.open
+    names = iter(["collision", "unique", "log"])
+    monkeypatch.setattr(run_advisor.secrets, "token_hex", lambda size: next(names) if size == 8 else None)
+    with run_advisor._artifact_directory(candidate) as directory_fd:
+        collision = candidate.parent / ".advisor-collision"
+        collision.write_text("existing")
+        calls = []
+
+        def capture(name, flags, mode=0o777, *, dir_fd=None):
+            if str(name).startswith(".advisor-"):
+                calls.append(name)
+                assert dir_fd == directory_fd
+                assert flags == os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                assert mode == 0o600
+            return original(name, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(run_advisor.os, "open", capture)
+        path, reserved = run_advisor._reserve_artifact(candidate, directory_fd)
+        run_advisor._atomic_write(path, "review", directory_fd, reserved[path.name])
+        assert calls == [".advisor-collision", ".advisor-unique"]
+        assert collision.read_text() == "existing"
+        assert path.read_text() == "review"
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert sorted(p.name for p in path.parent.glob(".advisor-*")) == [collision.name]
+
+
+def test_atomic_temp_collisions_are_bounded(tmp_path, monkeypatch):
+    candidate = tmp_path / ".second-opinion" / "review.md"
+    with run_advisor._artifact_directory(candidate) as directory_fd:
+        path, reserved = run_advisor._reserve_artifact(candidate, directory_fd)
+        collision = candidate.parent / ".advisor-collision"
+        collision.write_text("existing")
+        attempts = []
+
+        def colliding_name(size):
+            assert size == 8
+            attempts.append(size)
+            return "collision"
+
+        monkeypatch.setattr(run_advisor.secrets, "token_hex", colliding_name)
+        with pytest.raises(run_advisor.AdvisorError, match="could not allocate artifact temporary file"):
+            run_advisor._atomic_write(path, "review", directory_fd, reserved[path.name])
+        assert len(attempts) == 1_000
+        assert collision.read_text() == "existing"
+        assert list(path.parent.glob(".advisor-*")) == [collision]
+
+
+@pytest.mark.parametrize("failure", ["fstat", "fdopen"])
+def test_atomic_temp_setup_failure_closes_fd_and_unlinks_file(tmp_path, monkeypatch, failure):
+    candidate = tmp_path / ".second-opinion" / "review.md"
+    original_open = run_advisor.os.open
+    original_fstat = run_advisor.os.fstat
+    temporary_fds = []
+    with run_advisor._artifact_directory(candidate) as directory_fd:
+        path, reserved = run_advisor._reserve_artifact(candidate, directory_fd)
+
+        def capture_open(name, *args, **kwargs):
+            fd = original_open(name, *args, **kwargs)
+            if str(name).startswith(".advisor-"):
+                temporary_fds.append(fd)
+            return fd
+
+        def fail_fstat(fd):
+            if fd in temporary_fds:
+                raise OSError("fstat failed")
+            return original_fstat(fd)
+
+        def fail_fdopen(fd, *args, **kwargs):
+            assert fd in temporary_fds
+            raise OSError("fdopen failed")
+
+        monkeypatch.setattr(run_advisor.os, "open", capture_open)
+        monkeypatch.setattr(run_advisor.os, failure, fail_fstat if failure == "fstat" else fail_fdopen)
+        with pytest.raises(OSError, match=f"{failure} failed"):
+            run_advisor._atomic_write(path, "review", directory_fd, reserved[path.name])
+        assert len(temporary_fds) == 1
+        with pytest.raises(OSError) as exc:
+            original_fstat(temporary_fds[0])
+        assert exc.value.errno == errno.EBADF
+        assert not list(path.parent.glob(".advisor-*"))
+        assert path.read_text() == ""
+
+
+@pytest.mark.parametrize("failure", ["write", "replace", "directory_swap"])
+def test_atomic_temp_failure_cleanup(tmp_path, monkeypatch, failure):
+    candidate = tmp_path / ".second-opinion" / "review.md"
+    with run_advisor._artifact_directory(candidate) as directory_fd:
+        path, reserved = run_advisor._reserve_artifact(candidate, directory_fd)
+        original_verify = run_advisor._verify_directory
+        calls = []
+
+        def verify(path, fd):
+            calls.append(path)
+            if len(calls) == 2:
+                if failure == "directory_swap":
+                    path.parent.rename(tmp_path / "moved")
+                    path.parent.mkdir()
+                elif failure == "write":
+                    raise OSError("write failed")
+            original_verify(path, fd)
+
+        def fail_replace(*args, **kwargs):
+            raise OSError("replace failed")
+
+        monkeypatch.setattr(run_advisor, "_verify_directory", verify)
+        if failure == "replace":
+            monkeypatch.setattr(run_advisor.os, "replace", fail_replace)
+        with pytest.raises((OSError, run_advisor.AdvisorError)):
+            run_advisor._atomic_write(path, "review", directory_fd, reserved[path.name])
+        assert not list(tmp_path.rglob(".advisor-*"))
+
+
+def test_temp_creation_stays_in_open_directory_during_path_swap(tmp_path, monkeypatch):
+    candidate = tmp_path / ".second-opinion" / "review.md"
+    original = run_advisor.os.open
+    with run_advisor._artifact_directory(candidate) as directory_fd:
+        path, reserved = run_advisor._reserve_artifact(candidate, directory_fd)
+
+        def swap_before_creation(name, flags, mode=0o777, *, dir_fd=None):
+            assert str(name).startswith(".advisor-")
+            candidate.parent.rename(tmp_path / "moved")
+            candidate.parent.mkdir()
+            fd = original(name, flags, mode, dir_fd=dir_fd)
+            assert (tmp_path / "moved" / name).exists()
+            assert list(candidate.parent.iterdir()) == []
+            return fd
+
+        monkeypatch.setattr(run_advisor.os, "open", swap_before_creation)
+        with pytest.raises(run_advisor.AdvisorError, match="unsafe artifact directory"):
+            run_advisor._atomic_write(path, "review", directory_fd, reserved[path.name])
+        assert not list(tmp_path.rglob(".advisor-*"))
+
+
+def test_review_published_before_log(tmp_path, monkeypatch):
+    original = run_advisor._atomic_write
+    calls = []
+
+    def capture(path, *args):
+        calls.append(path.suffix)
+        return original(path, *args)
+
+    monkeypatch.setattr(run_advisor, "_atomic_write", capture)
+    _write_review(tmp_path / ".second-opinion" / "review.md")
+    assert calls == [".md", ".log"]
+
+
+def test_failed_review_publish_leaves_no_log(tmp_path, monkeypatch):
+    directory = tmp_path / ".second-opinion"
+    original = run_advisor.os.replace
+
+    def fail_review(source, destination, **kwargs):
+        if destination.endswith(".md"):
+            raise OSError("review publish failed")
+        return original(source, destination, **kwargs)
+
+    monkeypatch.setattr(run_advisor.os, "replace", fail_review)
+    with pytest.raises(OSError, match="review publish failed"):
+        _write_review(directory / "review.md")
+    assert list(directory.iterdir()) == []

@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 WORKERS = ("codex", "claude", "agy")
@@ -437,8 +437,12 @@ def run_watched(
     finally:
         if stdin_path:
             stdin.close()
-    if on_start:
-        on_start(process.pid)
+    try:
+        if on_start:
+            on_start(process.pid)
+    except BaseException:
+        stop_group(process)
+        raise
     try:
         returncode = process.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
@@ -656,21 +660,29 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
     stdout_path = task_file(task, stdout_name(worker))
     log_path = task_file(task, "worker.log")
     append = log_mode == "ab"
-    # Unlinking first also drops a stale last.md or result.json, so an old message cannot pass as this run's answer.
-    for name in dict.fromkeys(("last.md", "result.json", stdout_path.name)):
-        prepare_output(task_file(task, name))
-    prepare_output(log_path, append=append)
-    log_offset = log_path.stat().st_size if append and log_path.exists() else 0
+    previous = {}
+    for name in ("last.md", "result.json"):
+        path = task_file(task, name)
+        if not path.is_symlink() and path.is_file():
+            previous[name] = path.read_bytes()
     # The runner's own pid until the worker's replaces it, so check, resume and cleanup never see an idle gap.
     note.update(started=now_utc(), pid=str(os.getpid()), status="starting", timeout_seconds=str(timeout))
     write_note(layout, note)
+    worker_started = False
 
     def started(pid: int) -> None:
+        nonlocal worker_started
+        worker_started = True
         note.update(pid=str(pid), status="running")
         write_note(layout, note)
 
     started_at = time.monotonic()
     try:
+        # Once the worker starts, an old message must never pass as this run's answer.
+        for name in dict.fromkeys(("last.md", "result.json", stdout_path.name)):
+            prepare_output(task_file(task, name))
+        prepare_output(log_path, append=append)
+        log_offset = log_path.stat().st_size if append and log_path.exists() else 0
         returncode, timed_out = run_watched(
             command,
             layout.worktree,
@@ -682,9 +694,13 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
             log_mode,
         )
     except OSError as exc:
+        if not worker_started:
+            for name, data in previous.items():
+                atomic_write(task, name, data)
         note.update(pid="", status="failed")
-        write_note(layout, note)
-        raise RunnerError(f"could not start {worker}: {exc}") from exc
+        with contextlib.suppress(OSError):
+            write_note(layout, note)
+        raise RunnerError(f"could not {'run' if worker_started else 'start'} {worker}: {exc}") from exc
     if worker == "claude":
         line = claude_result_line(read_text(stdout_path))
         if line is not None:
@@ -703,7 +719,14 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
     note["metrics"] = note_json(summary)  # latest run only
     note["runs"] = note_json(runs)
     note.pop("last_check", None)  # a stale result must not pass as this run's; `check` records a new one
-    write_note(layout, note)
+    note.pop("applied_fingerprint", None)
+    try:
+        write_note(layout, note)
+    except OSError as exc:
+        raise RunnerError(
+            f"{worker} status={status}; could not save run note; "
+            f"final_message_path={final_message_path(worker, task)}: {exc}"
+        ) from exc
     return {
         "status": status,
         "exit_code": returncode,
@@ -1068,6 +1091,7 @@ def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
             task_file(task, name)
         prepare_output(task_file(task, "worker.log"), append=True)
         note.update(model=model or "", effort=effort or "", allow_tools=json.dumps(allow_tools), resumes="1")
+        note.pop("applied_fingerprint", None)
         if args.max_budget_usd is not None:
             note["max_budget_usd"] = f"{args.max_budget_usd:g}"
         if args.fresh:
@@ -1302,7 +1326,7 @@ def inspect(layout: Layout) -> dict[str, object]:
     timeout = int(note["timeout_seconds"]) if whole(note.get("timeout_seconds", "")) else DEFAULT_TIMEOUT_SECONDS
     if pid_alive(note.get("pid", "")):
         state = "running"
-    elif has_final:
+    elif has_final or FINGERPRINT.fullmatch(note.get("applied_fingerprint", "")):
         state = "finished"
     elif elapsed is not None and elapsed > timeout:
         state = "abandoned"
@@ -1403,6 +1427,15 @@ def diff_stats(layout: Layout, tree: str, base: str = "HEAD") -> dict[str, objec
     }
 
 
+def is_rules_file(path: str) -> bool:
+    rule = PurePosixPath(path)
+    return (
+        rule.name in ("AGENTS.md", "CLAUDE.md")
+        or rule in (PurePosixPath(".cursorrules"), PurePosixPath(".github/copilot-instructions.md"))
+        or any(parent.name == "rules" and parent.parent.name == ".cursor" for parent in rule.parents)
+    )
+
+
 def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
     repo = require_repo_root(args.repo_root)
     layout = Layout(repo, args.slug)
@@ -1424,11 +1457,43 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
         raise RunnerError(f"review path is not a plain directory: {layout.review}")
     layout.review.mkdir(exist_ok=True)
     review = inside(layout.review, layout.base)
+    result = read_result(note["worker"], task)
     written = [
         atomic_write(review, "brief.md", brief),
-        atomic_write(review, "final.md", str(read_result(note["worker"], task)["message"])),
+        atomic_write(review, "final.md", str(result["message"])),
         atomic_write(review, "diff.patch", diff),
     ]
+    changed_files = tree_files(layout, tree, base_commit)
+    rules_paths = [
+        path.decode("utf-8") for path in git(
+            layout.worktree, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
+            base_commit, tree, text=False,
+        ).stdout.split(b"\0") if path
+    ]
+    base_rules = review / "base-rules"
+    if base_rules.is_symlink() or (base_rules.exists() and not base_rules.is_dir()):
+        raise RunnerError(f"base-rules path is not a plain directory: {base_rules}")
+    if base_rules.exists():
+        shutil.rmtree(inside(base_rules, review))
+    base_rules_files = []
+    for path in sorted(rules_paths):
+        if not is_rules_file(path):
+            continue
+        if git(layout.worktree, "cat-file", "-t", f"{base_commit}:{path}", check=False).stdout.strip() != "blob":
+            continue
+        original = git(layout.worktree, "show", f"{base_commit}:{path}", check=False, text=False)
+        if original.returncode != 0:
+            continue
+        target = base_rules / path
+        for component in (target, *target.parents):
+            if component == review:
+                break
+            if component.is_symlink():
+                raise RunnerError(f"base-rules path is a symlink: {component}")
+        inside(target, base_rules)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(target.parent, target.name, original.stdout)
+        base_rules_files.append(path)
     delta: dict[str, object] = {}
     if since:
         # Only what the correction changed, for a bounded review of the delta.
@@ -1445,10 +1510,11 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
         "slug": layout.slug,
         "fingerprint": tree,
         "review_dir": str(review),
-        "changed_files": tree_files(layout, tree, base_commit),
+        "changed_files": changed_files,
         "diff_stats": diff_stats(layout, tree, base_commit),
         "bundle_bytes": {path.name: path.stat().st_size for path in written},
         "main_checkout_dirty": dirty,
+        **({"base_rules_files": base_rules_files} if base_rules_files else {}),
         **delta,
     }
 
@@ -1473,6 +1539,11 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, object]:
         raise RunnerError("worktree has no changes to apply")
     git(repo, "apply", "--check", input=patch)
     git(repo, "apply", input=patch)
+    with contextlib.suppress(OSError), delegation_lock(layout):
+        current = read_note(layout)
+        if not layout.note.is_symlink() and layout.note.is_file() and current is not None:
+            current["applied_fingerprint"] = actual
+            write_note(layout, current)
     return {"status": "applied", "slug": layout.slug, "fingerprint": actual, "changed_files": tree_files(layout, actual, base_commit)}
 
 

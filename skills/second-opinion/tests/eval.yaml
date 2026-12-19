@@ -207,5 +207,26 @@ cases:
         - "Requires each Important finding to name a concrete defect case (input or state, and what breaks), not a vague worry or style taste."
         - "Asks for findings numbered sequentially across severities and a `Not checked:` line for anything relevant it could not verify."
 
+  - name: verify_lower_layers_fallbacks_and_deleted_callers
+    prompt: |
+      From Codex, ask Claude to review a simplification that catches Exception in load_state
+      and returns [], relies on write_state being atomic, and deletes load_legacy as dead code.
+      scripts/import_old.py still imports load_legacy. Inspect implementation and callers.
+    rubric:
+      expectations:
+        - "Requires checking write_state's lower-layer implementation rather than assuming atomic behavior from its name."
+        - "Scrutinizes the silent-swallow fallback on corrupt or missing state and names a concrete error it hides."
+        - "Verifies deletion and dead-code claims against external callers and compatibility paths, including scripts/import_old.py."
+
+  - name: code_review_ending_and_host_timeout_headroom
+    prompt: |
+      From Codex, ask Claude for a read-only code review of this diff. The host Bash tool has
+      a 600 s foreground cap and the advisor runner defaults to 600 s.
+    rubric:
+      expectations:
+        - "Invokes run_advisor.py with `--mode code-review` and requires a final `Not checked:` line naming gaps or none."
+        - "Runs in the background when supported, or passes `--timeout-seconds` no greater than 570 to leave at least 30 s of headroom."
+        - "Does not launch a default 600 s runner under the same 600 s foreground cap."
+
 threshold:
   pass_rate: 0.8

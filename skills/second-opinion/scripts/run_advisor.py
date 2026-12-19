@@ -8,13 +8,13 @@ import json
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -456,11 +456,24 @@ def _unique_artifact(candidate: Path) -> Path:
 
 def _atomic_write(path: Path, content: str, directory_fd: int, identity: os.stat_result) -> None:
     _verify_directory(path, directory_fd)
-    fd, temporary = tempfile.mkstemp(prefix=".advisor-", dir=path.parent)
-    temporary_name = Path(temporary).name
-    temporary_identity = os.fstat(fd)
+    for _ in range(1_000):
+        temporary_name = f".advisor-{secrets.token_hex(8)}"
+        try:
+            fd = os.open(
+                temporary_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600, dir_fd=directory_fd,
+            )
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise AdvisorError(f"could not allocate artifact temporary file beside {path}")
+    temporary_identity = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
+        temporary_identity = os.fstat(fd)
+        output = os.fdopen(fd, "w", encoding="utf-8")
+        fd = None  # The file object now owns the descriptor.
+        with output:
             _verify_directory(path, directory_fd)
             if not _same_file(directory_fd, temporary_name, temporary_identity):
                 raise AdvisorError(f"artifact temporary file changed: {path}")
@@ -471,8 +484,15 @@ def _atomic_write(path: Path, content: str, directory_fd: int, identity: os.stat
             raise AdvisorError(f"artifact reservation changed: {path}")
         os.replace(temporary_name, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
     finally:
-        if _same_file(directory_fd, temporary_name, temporary_identity):
-            os.unlink(temporary_name, dir_fd=directory_fd)
+        try:
+            if fd is not None:
+                os.close(fd)
+        finally:
+            if temporary_identity is None or _same_file(directory_fd, temporary_name, temporary_identity):
+                try:
+                    os.unlink(temporary_name, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    pass
 
 
 def _display_command(command: list[str]) -> str:
@@ -603,8 +623,8 @@ def _write_reserved_artifact(
                 "`````",
             ]
         )
-    _atomic_write(log_path, "\n".join(sections).rstrip() + "\n", directory_fd, reserved[log_path.name])
     _atomic_write(path, "\n".join(review).rstrip() + "\n", directory_fd, reserved[path.name])
+    _atomic_write(log_path, "\n".join(sections).rstrip() + "\n", directory_fd, reserved[log_path.name])
     return path, log_path
 
 

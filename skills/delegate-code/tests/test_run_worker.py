@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
@@ -406,13 +407,15 @@ def test_legacy_note_without_base_commit_can_bundle_and_apply(env, capsys) -> No
 
 
 @pytest.mark.parametrize("remove_note", [False, True])
-def test_apply_succeeds_after_task_directory_is_deleted(env, capsys, remove_note) -> None:
+@pytest.mark.parametrize("remove_task", [False, True])
+def test_apply_succeeds_after_task_directory_is_deleted(env, capsys, remove_note, remove_task) -> None:
     repo = env["repo"]
     assert start(env, capsys)[0] == 0
     layout = rw.Layout(repo, "feat")
     code, bundle = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
     assert code == 0
-    shutil.rmtree(env["task"])
+    if remove_task:
+        shutil.rmtree(env["task"])
     if remove_note:
         layout.note.unlink()
     code, out = call(capsys, "apply", "--slug", "feat", "--repo-root", str(repo),
@@ -420,6 +423,106 @@ def test_apply_succeeds_after_task_directory_is_deleted(env, capsys, remove_note
     assert code == 0 and out["status"] == "applied"
     assert out["fingerprint"] == bundle["fingerprint"]
     assert (repo / "feature.txt").read_text() == "first\n"
+    if remove_note:
+        assert not layout.note.exists()
+    else:
+        assert rw.read_note(layout)["applied_fingerprint"] == bundle["fingerprint"]
+        assert rw.inspect(layout)["state"] == "finished"
+        code, out = call(capsys, "cleanup", "--slug", "feat", "--repo-root", str(repo), "--confirm")
+        assert code == 0 and out["previous_state"] == "finished"
+
+
+@pytest.mark.parametrize("final", ["missing", "empty"])
+def test_apply_records_finished_state_after_timeout_without_final(env, capsys, final) -> None:
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    note = rw.read_note(layout)
+    note.update(pid="", started="2020-01-01T00:00:00Z", timeout_seconds="1")
+    rw.write_note(layout, note)
+    last = env["task"] / "last.md"
+    last.unlink()
+    if final == "empty":
+        last.touch()
+    assert rw.inspect(layout)["state"] == "abandoned"
+    tree = rw.fingerprint(layout)
+    code, out = call(capsys, "apply", "--slug", "feat", "--repo-root", str(env["repo"]),
+                     "--confirm", "--expected-fingerprint", tree)
+    assert code == 0 and out["status"] == "applied"
+    assert rw.read_note(layout)["applied_fingerprint"] == tree
+    assert rw.inspect(layout)["state"] == "finished"
+
+
+def test_failed_apply_does_not_record_fingerprint(env, capsys) -> None:
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    (env["repo"] / "feature.txt").write_text("conflict\n")
+    code, out = call(capsys, "apply", "--slug", "feat", "--repo-root", str(env["repo"]),
+                     "--confirm", "--expected-fingerprint", rw.fingerprint(layout))
+    assert code == rw.ERROR_EXIT_CODE and "git apply" in out["error"]
+    assert "applied_fingerprint" not in rw.read_note(layout)
+
+
+def test_apply_note_write_error_does_not_fail_successful_apply(env, capsys, monkeypatch) -> None:
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    tree = rw.fingerprint(layout)
+
+    def fail_note(*args):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setattr(rw, "write_note", fail_note)
+    code, out = call(capsys, "apply", "--slug", "feat", "--repo-root", str(env["repo"]),
+                     "--confirm", "--expected-fingerprint", tree)
+    assert code == 0 and out["status"] == "applied" and out["fingerprint"] == tree
+    assert (env["repo"] / "feature.txt").read_text() == "first\n"
+
+
+def test_apply_rereads_note_under_lock(env, capsys, monkeypatch) -> None:
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    tree = rw.fingerprint(layout)
+    lock = rw.delegation_lock
+
+    @rw.contextlib.contextmanager
+    def concurrent_update(layout):
+        with lock(layout):
+            current = rw.read_note(layout)
+            current["last_check"] = '{"passed":true}'
+            rw.write_note(layout, current)
+            yield
+
+    monkeypatch.setattr(rw, "delegation_lock", concurrent_update)
+    code, out = call(capsys, "apply", "--slug", "feat", "--repo-root", str(env["repo"]),
+                     "--confirm", "--expected-fingerprint", tree)
+    assert code == 0 and out["status"] == "applied"
+    current = rw.read_note(layout)
+    assert current["applied_fingerprint"] == tree
+    assert current["last_check"] == '{"passed":true}'
+
+
+@pytest.mark.parametrize("worker,mode,status", [("codex", "empty", "empty"), ("claude", "malformed", "failed")])
+def test_failed_resume_after_apply_clears_applied_state(env, capsys, monkeypatch, worker, mode, status) -> None:
+    assert start(env, capsys, worker)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    tree = rw.fingerprint(layout)
+    code, out = call(capsys, "apply", "--slug", "feat", "--repo-root", str(env["repo"]),
+                     "--confirm", "--expected-fingerprint", tree)
+    assert code == 0 and rw.read_note(layout)["applied_fingerprint"] == tree
+    monkeypatch.setenv("FAKE_MODE", mode)
+    code, out = resume(env, capsys, "feat", worker)
+    assert code == rw.STATUS_EXIT_CODES[status] and out["status"] == status
+    assert "applied_fingerprint" not in rw.read_note(layout)
+    assert rw.inspect(layout)["state"] == "unknown"
+
+
+@pytest.mark.parametrize("applied,live,expected", [
+    ("a" * 40, False, "finished"), ("b" * 64, False, "finished"),
+    ("bad", False, "abandoned"), ("a" * 40, True, "running"),
+])
+def test_applied_state_requires_valid_fingerprint_and_idle_process(env, applied, live, expected) -> None:
+    write_note(env["repo"], "feat", env["task"], applied_fingerprint=applied,
+               pid=str(os.getpid()) if live else "", started="2020-01-01T00:00:00Z", timeout_seconds="1")
+    assert rw.inspect(rw.Layout(env["repo"], "feat"))["state"] == expected
 
 
 @pytest.mark.parametrize("source", ["config", "env", "textconv"])
@@ -1157,6 +1260,81 @@ def test_resume_output_prep_error_does_not_spend_correction_slot(env, capsys) ->
     assert code == 0 and rw.read_note(rw.Layout(env["repo"], "feat"))["resumes"] == "1"
 
 
+@pytest.mark.parametrize("failure", ["note", "launch"])
+@pytest.mark.parametrize("worker", rw.WORKERS)
+def test_execute_prelaunch_error_preserves_previous_outputs(env, capsys, monkeypatch, failure, worker) -> None:
+    assert start(env, capsys, worker)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    previous = {"last.md": b"prior last\r\n\xff", "result.json": b"prior result\r\n\xfe"}
+    for name, data in previous.items():
+        (env["task"] / name).write_bytes(data)
+    argv = (env["root"] / "argv.log").read_bytes()
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setattr(rw, "write_note" if failure == "note" else "run_watched", fail)
+    error = OSError if failure == "note" else rw.RunnerError
+    with pytest.raises(error):
+        rw.execute(layout, rw.read_note(layout), [str(env["bin"] / worker)], None, 10, "ab")
+    assert (env["root"] / "argv.log").read_bytes() == argv
+    for name, data in previous.items():
+        assert (env["task"] / name).read_bytes() == data
+
+
+def test_execute_error_after_worker_started_does_not_restore_stale_outputs(env, capsys, monkeypatch) -> None:
+    assert start(env, capsys, "claude")[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    (env["task"] / "last.md").write_text("old last\n")
+
+    def fail_after_start(command, cwd, stdin, stdout, stderr, timeout, on_start, log_mode):
+        on_start(123)
+        raise OSError(errno.EIO, "wait failed")
+
+    monkeypatch.setattr(rw, "run_watched", fail_after_start)
+    with pytest.raises(rw.RunnerError, match="could not run claude"):
+        rw.execute(layout, rw.read_note(layout), [], None, 10, "ab")
+    assert not (env["task"] / "last.md").exists()
+    assert not (env["task"] / "result.json").exists()
+
+
+def test_run_watched_stops_worker_if_start_note_fails(env) -> None:
+    pids = []
+
+    def fail_note(pid):
+        pids.append(pid)
+        raise OSError(errno.ENOSPC, "disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        rw.run_watched([sys.executable, "-c", "import time; time.sleep(30)"], env["root"], None,
+                       env["task"] / "events.jsonl", None, 10, fail_note)
+    assert len(pids) == 1 and not rw.pid_alive(str(pids[0]))
+
+
+@pytest.mark.parametrize("worker", rw.WORKERS)
+@pytest.mark.parametrize("mode,status", [("ok", "ok"), ("empty", "empty")])
+def test_execute_final_note_error_names_status_and_final_message(env, capsys, monkeypatch, worker, mode, status) -> None:
+    assert start(env, capsys, worker)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    write = rw.write_note
+
+    def fail_final(layout, note):
+        if note["status"] in ("starting", "running"):
+            return write(layout, note)
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setenv("FAKE_MODE", mode)
+    monkeypatch.setattr(rw, "write_note", fail_final)
+    with pytest.raises(rw.RunnerError) as error:
+        rw.execute(layout, rw.read_note(layout),
+                   rw.build_command(worker, str(env["bin"] / worker), full_access=False, task=env["task"]),
+                   None, 10, "ab")
+    message = str(error.value)
+    assert f"status={status}" in message
+    assert f"final_message_path={rw.final_message_path(worker, env['task'])}" in message
+    assert "disk full" in message
+
+
 @pytest.mark.parametrize("bad", ["", "   ", "make test\nrm -rf x", "make\ttest", "a\x7fb", "echo 'a b'"])
 def test_invalid_check_cmd_rejected_before_touching_repo(env, capsys, bad) -> None:
     code, out = start(env, capsys, "codex", "feat", f"--check-cmd={bad}")
@@ -1357,6 +1535,147 @@ def test_bundle_task_dir_must_match_and_since_fingerprint_writes_delta(env, caps
         assert code == rw.ERROR_EXIT_CODE and "--since-fingerprint" in out["error"]
     assert call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))[0] == 0
     assert not (review / "delta.patch").exists()
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("AGENTS.md", True), ("src/AGENTS.md", True), ("CLAUDE.md", True), ("src/deep/CLAUDE.md", True),
+    (".cursorrules", True), (".github/copilot-instructions.md", True),
+    (".cursor/rules/foo.mdc", True), (".cursor/rules/nested/foo.mdc", True),
+    ("web/.cursor/rules/foo.mdc", True), ("web/.cursor/rules/nested/foo.mdc", True),
+    ("NOT_AGENTS.md", False), ("AGENTS.md.bak", False), ("src/.cursorrules", False),
+    (".cursor/rules-old/foo.mdc", False), (".cursor/rules", False),
+])
+def test_is_rules_file(path, expected) -> None:
+    assert rw.is_rules_file(path) is expected
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_bundle_exports_original_rules_and_removes_stale_snapshot(env, capsys, deleted) -> None:
+    repo = env["repo"]
+    originals = {"AGENTS.md": b"original agents\r\n\xff", ".cursor/rules/foo.mdc": b"original cursor\n",
+                 "src/CLAUDE.md": b"original claude\n", "\u017elt\u00fd/AGENTS.md": b"original nested agents\n",
+                 "web/.cursor/rules/foo.mdc": b"original nested cursor\n"}
+    for name, data in originals.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    run_git(repo, "add", ".")
+    run_git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "rules")  # pii:allow
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(repo, "feat")
+    for name in originals:
+        path = layout.worktree / name
+        if deleted:
+            path.unlink()
+        else:
+            path.write_bytes(b"worker rules\n")
+    code, out = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == 0 and out["base_rules_files"] == sorted(originals)
+    snapshot = layout.review / "base-rules"
+    for name, data in originals.items():
+        assert (snapshot / name).read_bytes() == data
+    run_git(layout.worktree, "restore", ".")
+    code, out = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == 0 and "base_rules_files" not in out
+    assert not snapshot.exists()
+
+
+@pytest.mark.parametrize("destination", ["notes.md", "docs/AGENTS.md"])
+def test_bundle_exports_source_rules_after_rename(env, capsys, destination) -> None:
+    repo = env["repo"]
+    original = b"Pre-worker repository rules.\nKeep all supported compatibility paths.\n"
+    (repo / "AGENTS.md").write_bytes(original)
+    run_git(repo, "add", "AGENTS.md")
+    run_git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "rules")  # pii:allow
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(repo, "feat")
+    target = layout.worktree / destination
+    target.parent.mkdir(parents=True, exist_ok=True)
+    (layout.worktree / "AGENTS.md").rename(target)
+    code, out = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == 0 and out["base_rules_files"] == ["AGENTS.md"]
+    assert out["changed_files"] == sorted([destination, "feature.txt"])
+    assert (layout.review / "base-rules" / "AGENTS.md").read_bytes() == original
+
+
+@pytest.mark.parametrize("kind", ["tree", "gitlink"])
+def test_bundle_skips_non_blob_base_rules(env, capsys, kind) -> None:
+    repo = env["repo"]
+    name = "AGENTS.md" if kind == "tree" else ".cursor/rules/entry"
+    if kind == "tree":
+        directory = repo / name
+        directory.mkdir()
+        (directory / "ordinary.txt").write_text("not a rules file\n")
+        run_git(repo, "add", name)
+    else:
+        commit = run_git(repo, "rev-parse", "HEAD").strip()
+        run_git(repo, "update-index", "--add", "--cacheinfo", f"160000,{commit},{name}")
+    run_git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "non-blob")  # pii:allow
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(repo, "feat")
+    target = layout.worktree / name
+    if target.is_dir():
+        shutil.rmtree(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("new rules\n")
+    code, out = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == 0 and "base_rules_files" not in out
+    assert not (layout.review / "base-rules").exists()
+
+
+@pytest.mark.parametrize("failure", ["result", "write"])
+def test_bundle_preserves_snapshot_if_result_or_bundle_write_fails(env, capsys, monkeypatch, failure) -> None:
+    repo = env["repo"]
+    original = b"original rules\n"
+    (repo / "AGENTS.md").write_bytes(original)
+    run_git(repo, "add", "AGENTS.md")
+    run_git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "rules")  # pii:allow
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(repo, "feat")
+    (layout.worktree / "AGENTS.md").write_text("worker rules\n")
+    assert call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))[0] == 0
+    run_git(layout.worktree, "restore", "AGENTS.md")
+    write = rw.atomic_write
+
+    def fail_result(*args):
+        raise OSError(errno.EIO, "result unreadable")
+
+    def fail_write(directory, name, data):
+        if name == "diff.patch":
+            raise OSError(errno.ENOSPC, "disk full")
+        return write(directory, name, data)
+
+    monkeypatch.setattr(rw, "read_result" if failure == "result" else "atomic_write",
+                        fail_result if failure == "result" else fail_write)
+    code, out = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == rw.ERROR_EXIT_CODE and out["status"] == "error"
+    assert (layout.review / "base-rules" / "AGENTS.md").read_bytes() == original
+
+
+def test_bundle_new_rules_have_no_base_snapshot(env, capsys) -> None:
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    (layout.worktree / "AGENTS.md").write_text("new rules\n")
+    code, out = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(env["repo"]))
+    assert code == 0 and "AGENTS.md" in out["changed_files"]
+    assert "base_rules_files" not in out
+    assert not (layout.review / "base-rules").exists()
+
+
+@pytest.mark.parametrize("outside", [False, True])
+def test_bundle_refuses_symlinked_base_rules(env, capsys, outside) -> None:
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    layout.review.mkdir()
+    target = env["root"] / "rules" if outside else layout.review / "rules"
+    target.mkdir()
+    marker = target / "AGENTS.md"
+    marker.write_bytes(b"keep me\n")
+    (layout.review / "base-rules").symlink_to(target, target_is_directory=True)
+    code, out = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(env["repo"]))
+    assert code == rw.ERROR_EXIT_CODE and "base-rules" in out["error"]
+    assert marker.read_bytes() == b"keep me\n"
+    assert (layout.review / "base-rules").is_symlink()
 
 
 # ---------------------------------------------------------------- check-log distiller

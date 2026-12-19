@@ -137,5 +137,18 @@ cases:
         - "Shows both worker and reviewer per code task in the plan table."
         - "Keeps every task's reviewer distinct from both that task's worker and Cursor."
 
+  - name: delta_review_preserves_findings_and_pre_worker_rules
+    prompt: |
+      In Codex, orchestrate a correction by worker Claude with reviewer Gemini. A prior review
+      has addressed, deferred and refuted findings with file evidence. The correction changes
+      supporting code for one refuted finding and edits AGENTS.md. The correction spans 40 lines.
+      A prior bundle fingerprint is available. Perform the one delta review before merge approval.
+    rubric:
+      expectations:
+        - "Uses `bundle --since-fingerprint` with the prior fingerprint and reviews delta.patch in `--mode code-review` rather than the whole diff."
+        - "Carries addressed, deferred and refuted findings with evidence and reopens any whose supporting code changed."
+        - "Supplies pre-worker rules copies exported by bundle under `.delegate-code/<slug>.review/base-rules/` when the worker edited AGENTS.md."
+        - "Runs one delta pass per correction and waits for merge approval."
+
 threshold:
   pass_rate: 0.8

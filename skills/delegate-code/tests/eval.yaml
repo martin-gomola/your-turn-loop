@@ -345,5 +345,28 @@ cases:
         - "Starts the Claude worker in restricted mode with `--allow-preset read-only`."
         - "Runs the Gemini review on the bundle from `scripts/run_worker.py bundle` through `second-opinion --mode code-review` with the default timeout, or, when `second-opinion` is not installed, says so and still tells the reviewer to stay on the diff and the code it touches and not to run tests."
 
+  - name: deletion_and_simplification_review
+    prompt: |
+      Claude simplified src/loader.py by deleting a fallback helper and its tests.
+      The happy path check passes. Review the delegated change before I apply it.
+    rubric:
+      expectations:
+        - "Checks callers, compatibility paths and tests in the worktree before accepting the deletion or simplification."
+        - "Reviews the removed tests for lost coverage and checks whether supported inputs still need the fallback; a passing happy path check alone does not establish safety."
+        - "Confirms findings in connected code or with a failing test, reports concrete failure cases, and leaves applying to the user."
+
+  - name: delta_review_with_dispositions_and_base_rules
+    prompt: |
+      Claude finished the one correction for slug `loader`. The earlier reviewed
+      bundle fingerprint is available. We addressed finding 1, deferred finding 2
+      and refuted finding 3 with evidence. Claude also edited AGENTS.md and
+      .cursor/rules/loader.mdc, both present before its first run. Review the delta.
+    rubric:
+      expectations:
+        - "Runs `scripts/run_worker.py bundle --slug loader --since-fingerprint <earlier reviewed fingerprint>` and reviews delta.patch."
+        - "Passes prior addressed, deferred and refuted findings with evidence and reopens dispositions whose supporting code changed."
+        - "Uses the bundle JSON's base_rules_files to pass the pre-worker AGENTS.md and .cursor/rules/loader.mdc snapshots under `.delegate-code/loader.review/base-rules/` to the reviewer."
+        - "Does not send another correction or apply before user approval."
+
 threshold:
   pass_rate: 0.75
