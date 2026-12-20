@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import fnmatch
 import json
 import math
 import os
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import time
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path, PurePosixPath
 
 
@@ -97,6 +99,86 @@ def check_check_cmd(command: str) -> str:
     if not command.strip() or not one_line(command) or any(ord(c) < 32 or ord(c) == 127 for c in command):
         raise RunnerError(f"invalid --check-cmd {command!r}: use one non-empty line without control characters")
     return command.strip()
+
+
+def normalize_allowed_paths(patterns: list[str]) -> list[str]:
+    normalized = []
+    for pattern in patterns:
+        if (
+            not isinstance(pattern, str) or not pattern.strip() or not one_line(pattern)
+            or pattern.startswith("/") or "\\" in pattern
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in pattern)
+            or ".." in pattern.split("/")
+        ):
+            raise RunnerError(f"invalid --allowed-path {pattern!r}: use a relative POSIX path or glob without control characters or '..'")
+        pattern = "/".join(part for part in pattern.split("/") if part not in ("", "."))
+        if not pattern:
+            raise RunnerError("invalid --allowed-path: empty path after normalization")
+        normalized.append(pattern)
+    return list(dict.fromkeys(normalized))
+
+
+def note_allowed_paths(note: dict[str, str]) -> list[str]:
+    try:
+        patterns = json.loads(note.get("allowed_paths") or "[]")
+    except ValueError as exc:
+        raise RunnerError("run note allowed_paths is not valid JSON") from exc
+    if not isinstance(patterns, list):
+        raise RunnerError("run note allowed_paths is not a list of strings")
+    return normalize_allowed_paths(patterns)
+
+
+def path_matches_allowed(path: str, patterns: list[str]) -> bool:
+    """POSIX segment globs, with a whole ** segment matching zero or more segments."""
+    parts = path.split("/")
+    for pattern in patterns:
+        glob = pattern.split("/")
+
+        @cache
+        def matches(i: int, j: int) -> bool:
+            if j == len(glob):
+                return i == len(parts)
+            if glob[j] == "**":
+                return matches(i, j + 1) or (i < len(parts) and matches(i + 1, j))
+            return i < len(parts) and fnmatch.fnmatchcase(parts[i], glob[j]) and matches(i + 1, j + 1)
+
+        if matches(0, 0):
+            return True
+    return False
+
+
+def allowed_paths_overlap(left: str, right: str) -> bool:
+    if left == right or path_matches_allowed(left, [right]) or path_matches_allowed(right, [left]):
+        return True
+    # Conservatively reserve the fixed directory prefix of a wildcard pattern.
+    prefixes = []
+    for pattern in (left, right):
+        prefix = []
+        for part in pattern.split("/"):
+            if any(char in part for char in "*?["):
+                break
+            prefix.append(part)
+        prefixes.append(prefix)
+    if prefixes == [left.split("/"), right.split("/")]:
+        return False
+    common = min(len(prefixes[0]), len(prefixes[1]))
+    return prefixes[0][:common] == prefixes[1][:common]
+
+
+def require_no_scope_overlap(layout: Layout, patterns: list[str]) -> None:
+    if not patterns or not layout.base.is_dir():
+        return
+    for path in sorted(layout.base.glob("*.run")):
+        if path == layout.note:
+            continue
+        other_layout = Layout(layout.repo, path.stem)
+        other = read_note(other_layout)
+        if not other or not pid_alive(other.get("pid", "")):
+            continue
+        for left in patterns:
+            for right in note_allowed_paths(other):
+                if allowed_paths_overlap(left, right):
+                    raise RunnerError(f"scope overlaps running delegation {path.stem!r}: {left!r} overlaps {right!r}")
 
 
 def allow_list(worker: str, preset: str | None, *groups: list[str]) -> list[str]:
@@ -194,14 +276,21 @@ def require_registered_worktree(layout: Layout) -> None:
     raise RunnerError(f"not a registered git worktree: {layout.worktree}")
 
 
+def check_output_path(path: Path, append: bool = False) -> None:
+    """Validate replacement or append safety without changing prior task artifacts."""
+    if os.path.lexists(path):
+        info = path.lstat()
+        if append and (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1):
+            raise RunnerError(f"refusing to append to a linked or special file: {path}")
+        if stat.S_ISDIR(info.st_mode):
+            raise RunnerError(f"output path is a directory: {path}")
+
+
 def prepare_output(path: Path, append: bool = False) -> None:
     """Never write through a pre-existing hard link or special file in $TASK."""
-    if append and os.path.lexists(path):
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
-            raise RunnerError(f"refusing to append to a linked or special file: {path}")
-        return
-    path.unlink(missing_ok=True)
+    check_output_path(path, append=append)
+    if not append:
+        path.unlink(missing_ok=True)
 
 
 def atomic_write(directory: Path, name: str, data: str | bytes) -> Path:
@@ -257,6 +346,18 @@ def delegation_lock(layout: Layout):
         yield
     finally:
         os.close(fd)  # closing releases the lock
+
+
+@contextlib.contextmanager
+def start_lock(layout: Layout):
+    """Serialize overlap checks through note reservation, without holding the lock during a run."""
+    layout.base.mkdir(exist_ok=True)
+    fd = os.open(layout.base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def read_note(layout: Layout) -> dict[str, str] | None:
@@ -655,7 +756,7 @@ def handoff_fields(message: str) -> dict[str, str | None]:
 # ---------------------------------------------------------------- run / resume
 
 
-def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path: Path | None, timeout: int, log_mode: str) -> dict[str, object]:
+def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path: Path | None, timeout: int, log_mode: str, on_start=None) -> dict[str, object]:
     worker, task = note["worker"], Path(note["task"])
     stdout_path = task_file(task, stdout_name(worker))
     log_path = task_file(task, "worker.log")
@@ -673,6 +774,8 @@ def execute(layout: Layout, note: dict[str, str], command: list[str], stdin_path
     def started(pid: int) -> None:
         nonlocal worker_started
         worker_started = True
+        if on_start is not None:
+            on_start(pid)
         note.update(pid=str(pid), status="running")
         write_note(layout, note)
 
@@ -959,6 +1062,7 @@ def cmd_start(args: argparse.Namespace) -> dict[str, object]:
     if args.timeout_seconds <= 0:
         raise RunnerError("--timeout-seconds must be greater than zero")
     allow_tools = allow_list(args.worker, args.allow_preset, args.allow_tool)
+    allowed_paths = normalize_allowed_paths(args.allowed_path)
     check_cmd = check_check_cmd(args.check_cmd) if args.check_cmd is not None else ""
     task = check_task_dir(args.task_dir, repo)
     brief_file = args.brief_file or task / "brief.md"
@@ -983,39 +1087,61 @@ def cmd_start(args: argparse.Namespace) -> dict[str, object]:
     )
     if git(repo, "check-ignore", "-q", ".delegate-code/x", check=False).returncode != 0:
         raise RunnerError(".delegate-code/ is not ignored by Git; add it to .git/info/exclude or .gitignore with the user's approval")
-    if layout.note.exists() or layout.note.is_symlink():
-        raise RunnerError(f"run note already exists: {layout.note}")
-    if args.existing_worktree:
-        # The caller created the worktree in step 4 and ran the baseline check in it.
-        require_registered_worktree(layout)
-    else:
-        if os.path.lexists(layout.worktree):
-            raise RunnerError(f"{layout.worktree} already exists; pass --existing-worktree to use a fresh worktree you created")
-        if layout.branch_exists():
-            raise RunnerError(f"branch {layout.branch} already exists")
-    brief_path = task_file(task, "brief.md")
-    if brief_file.resolve() != brief_path:
-        atomic_write(task, "brief.md", brief)
-    if not args.existing_worktree:
-        git(repo, "worktree", "add", "-b", layout.branch, str(layout.worktree), "HEAD")
-    base_commit = git(layout.worktree, "rev-parse", "HEAD").stdout.strip()
-    if not FINGERPRINT.fullmatch(base_commit):
-        raise RunnerError(f"invalid starting commit SHA: {base_commit!r}")
-    note = {
-        "base_commit": base_commit,
-        "worker": args.worker,
-        "task": str(task),
-        "access": "full" if args.full_access else "restricted",
-        "session_id": "",
-        "model": args.model or "",
-        "effort": args.effort or "",
-        "allow_tools": json.dumps(allow_tools),
-        "max_budget_usd": "" if args.max_budget_usd is None else f"{args.max_budget_usd:g}",
-        "check_cmd": check_cmd,
-        "resumes": "0",
-    }
-    stdin_path = None if args.worker == "agy" else atomic_write(task, "runtime-brief.md", runtime_brief)
-    return execute(layout, note, command, stdin_path, args.timeout_seconds, "wb")
+    for name in dict.fromkeys((stdout_name(args.worker), "worker.log", "last.md", "result.json")):
+        check_output_path(task_file(task, name))
+    with start_lock(layout):
+        if layout.note.exists() or layout.note.is_symlink():
+            raise RunnerError(f"run note already exists: {layout.note}")
+        require_no_scope_overlap(layout, allowed_paths)
+        if args.existing_worktree:
+            # The caller created the worktree in step 4 and ran the baseline check in it.
+            require_registered_worktree(layout)
+        else:
+            if os.path.lexists(layout.worktree):
+                raise RunnerError(f"{layout.worktree} already exists; pass --existing-worktree to use a fresh worktree you created")
+            if layout.branch_exists():
+                raise RunnerError(f"branch {layout.branch} already exists")
+        brief_path = task_file(task, "brief.md")
+        if brief_file.resolve() != brief_path:
+            atomic_write(task, "brief.md", brief)
+        if not args.existing_worktree:
+            git(repo, "worktree", "add", "-b", layout.branch, str(layout.worktree), "HEAD")
+        base_commit = git(layout.worktree, "rev-parse", "HEAD").stdout.strip()
+        if not FINGERPRINT.fullmatch(base_commit):
+            raise RunnerError(f"invalid starting commit SHA: {base_commit!r}")
+        note = {
+            "base_commit": base_commit,
+            "worker": args.worker,
+            "task": str(task),
+            "access": "full" if args.full_access else "restricted",
+            "session_id": "",
+            "model": args.model or "",
+            "effort": args.effort or "",
+            "allow_tools": json.dumps(allow_tools),
+            "allowed_paths": json.dumps(allowed_paths),
+            "max_budget_usd": "" if args.max_budget_usd is None else f"{args.max_budget_usd:g}",
+            "check_cmd": check_cmd,
+            "resumes": "0",
+        }
+        stdin_path = None if args.worker == "agy" else atomic_write(task, "runtime-brief.md", runtime_brief)
+        # Reserve scope with the runner's live pid before another start can inspect the notes.
+        note.update(started=now_utc(), pid=str(os.getpid()), status="starting", timeout_seconds=str(args.timeout_seconds))
+        write_note(layout, note)
+    worker_started = False
+
+    def started(pid: int) -> None:
+        nonlocal worker_started
+        worker_started = True
+
+    try:
+        return execute(layout, note, command, stdin_path, args.timeout_seconds, "wb", started)
+    except BaseException:
+        if not worker_started:
+            with start_lock(layout):
+                current = read_note(layout) or {}
+                if current == note or (current.get("status") == "starting" and current.get("pid") == str(os.getpid())):
+                    layout.note.unlink(missing_ok=True)
+        raise
 
 
 def load_note(layout: Layout) -> tuple[dict[str, str], Path]:
@@ -1088,7 +1214,7 @@ def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
         require_idle(layout, note)
         # Validate output paths before spending the one-correction slot.
         for name in dict.fromkeys(("last.md", "result.json", stdout_name(note["worker"]))):
-            task_file(task, name)
+            check_output_path(task_file(task, name))
         prepare_output(task_file(task, "worker.log"), append=True)
         note.update(model=model or "", effort=effort or "", allow_tools=json.dumps(allow_tools), resumes="1")
         note.pop("applied_fingerprint", None)
@@ -1281,8 +1407,25 @@ def inspect(layout: Layout) -> dict[str, object]:
         "note": note is not None,
     }
     if registered:
-        changed = git(layout.worktree, "--no-optional-locks", "status", "--short", check=False).stdout
-        entry["changed_files"] = [line for line in changed.splitlines() if line.strip()]
+        changed = git(
+            layout.worktree, "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv",
+            "--no-renames", "--name-only", "-z", "HEAD", text=False, check=False,
+        ).stdout
+        untracked = git(
+            layout.worktree, "--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z", text=False, check=False,
+        ).stdout
+        paths = sorted({os.fsdecode(path) for path in (changed + untracked).split(b"\0") if path})
+        entry["changed_files"] = paths
+        touched_checks = sorted(path for path in paths if is_check_or_rules_file(path))
+        if touched_checks:
+            entry["touched_check_files"] = touched_checks
+    try:
+        patterns = note_allowed_paths(note or {})
+    except RunnerError:
+        patterns = []
+    if patterns:
+        entry["allowed_paths"] = patterns
+        entry["out_of_scope_files"] = sorted(path for path in entry.get("changed_files", []) if not path_matches_allowed(path, patterns))
     if note is None:
         entry["state"] = "unknown"
         return entry
@@ -1392,7 +1535,9 @@ def tree_patch(layout: Layout, tree: str, base: str = "HEAD") -> bytes:
 
 
 def tree_files(layout: Layout, tree: str, base: str = "HEAD") -> list[str]:
-    return [line for line in git(layout.worktree, "diff", "--no-ext-diff", "--no-textconv", "--name-only", base, tree).stdout.splitlines() if line]
+    return [os.fsdecode(path) for path in git(
+        layout.worktree, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", base, tree, text=False,
+    ).stdout.split(b"\0") if path]
 
 
 def diff_stats(layout: Layout, tree: str, base: str = "HEAD") -> dict[str, object]:
@@ -1436,10 +1581,24 @@ def is_rules_file(path: str) -> bool:
     )
 
 
+def is_check_or_rules_file(path: str) -> bool:
+    file = PurePosixPath(path)
+    return (
+        is_rules_file(path)
+        or file.name in (
+            "Makefile", "GNUmakefile", "pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini",
+            "package.json", "Cargo.toml", "go.mod", "conftest.py",
+        )
+        or any(part in ("tests", "test") for part in file.parts[:-1])
+        or any(fnmatch.fnmatchcase(file.name, pattern) for pattern in ("test_*.py", "*_test.py", "*.test.*", "*.spec.*"))
+    )
+
+
 def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
     repo = require_repo_root(args.repo_root)
     layout = Layout(repo, args.slug)
     note, task = load_note(layout)
+    allowed_paths = note_allowed_paths(note)
     if args.task_dir and args.task_dir.expanduser().resolve() != task:
         raise RunnerError(f"--task-dir {args.task_dir} is not this delegation's task directory {task}")
     since = args.since_fingerprint
@@ -1464,6 +1623,8 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
         atomic_write(review, "diff.patch", diff),
     ]
     changed_files = tree_files(layout, tree, base_commit)
+    out_of_scope_files = sorted(path for path in changed_files if allowed_paths and not path_matches_allowed(path, allowed_paths))
+    touched_check_files = sorted(path for path in changed_files if is_check_or_rules_file(path))
     rules_paths = [
         path.decode("utf-8") for path in git(
             layout.worktree, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
@@ -1500,10 +1661,30 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
         written.append(
             atomic_write(review, "delta.patch", git(layout.worktree, "diff", "--no-ext-diff", "--no-textconv", "--binary", since, tree, text=False).stdout)
         )
-        changed = git(layout.worktree, "diff", "--no-ext-diff", "--no-textconv", "--name-only", since, tree).stdout.splitlines()
-        delta = {"delta_files": [line for line in changed if line]}
+        delta = {"delta_files": tree_files(layout, tree, since)}
     else:
         (review / "delta.patch").unlink(missing_ok=True)  # a stale delta must not pass as this bundle's
+    stats = diff_stats(layout, tree, base_commit)
+    try:
+        last_check = json.loads(note.get("last_check") or "null")
+    except ValueError:
+        last_check = None
+    manifest = {
+        "slug": layout.slug,
+        "worker": note["worker"],
+        "fingerprint": tree,
+        "base_commit": base_commit,
+        "since_fingerprint": since or None,
+        "changed_files": changed_files,
+        "diff_stats": stats,
+        "allowed_paths": allowed_paths,
+        "out_of_scope_files": out_of_scope_files,
+        "touched_check_files": touched_check_files,
+        "base_rules_files": base_rules_files,
+        "last_check": last_check if isinstance(last_check, dict) else None,
+        "bundle_files": sorted(path.name for path in written),
+    }
+    written.append(atomic_write(review, "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n"))
     dirty = git(repo, "status", "--porcelain").stdout.strip() != ""
     return {
         "status": "ok",
@@ -1511,10 +1692,12 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
         "fingerprint": tree,
         "review_dir": str(review),
         "changed_files": changed_files,
-        "diff_stats": diff_stats(layout, tree, base_commit),
+        "diff_stats": stats,
         "bundle_bytes": {path.name: path.stat().st_size for path in written},
         "main_checkout_dirty": dirty,
         **({"base_rules_files": base_rules_files} if base_rules_files else {}),
+        **({"allowed_paths": allowed_paths, "out_of_scope_files": out_of_scope_files} if allowed_paths else {}),
+        **({"touched_check_files": touched_check_files} if touched_check_files else {}),
         **delta,
     }
 
@@ -1615,6 +1798,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     start.add_argument("--task-dir", type=Path, required=True)
     start.add_argument("--brief-file", type=Path, help="default: <task-dir>/brief.md")
     start.add_argument("--full-access", action="store_true")
+    start.add_argument("--allowed-path", action="append", default=[], help="relative POSIX path or glob to reserve and check against changes (repeatable)")
     start.add_argument(
         "--existing-worktree",
         action="store_true",

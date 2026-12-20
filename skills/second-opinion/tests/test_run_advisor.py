@@ -81,6 +81,7 @@ def test_builds_read_only_provider_commands() -> None:
         "--sandbox",
         "read-only",
         "--ephemeral",
+        "--json",
         "-",
     ]
     with pytest.raises(run_advisor.AdvisorError, match="only for the claude"):
@@ -93,6 +94,51 @@ def test_display_command_preserves_attached_gemini_prompt_flag() -> None:
     assert run_advisor._display_command(command).endswith("'-p=<final prompt>'")
     codex = run_advisor.build_command("codex", "/bin/codex", 600, "Review this")
     assert run_advisor._display_command(codex).endswith(" -")
+
+
+def test_isolated_claude_preserves_model_effort_resume_and_read_only_flags() -> None:
+    options = {"resume": "aaaa1111", "model": "sonnet", "effort": "high"}
+    normal = run_advisor.build_command("claude", "/bin/claude", 600, "Review", **options)
+    isolated = run_advisor.build_command("claude", "/bin/claude", 600, "Review", isolated=True, **options)
+
+    assert isolated == normal[:6] + ["--strict-mcp-config", "--setting-sources", "project,local"] + normal[6:]
+    assert "--bare" not in isolated
+    assert run_advisor.build_command("claude", "/bin/claude", 600, "Review", isolated=False, **options) == normal
+
+
+@pytest.mark.parametrize("provider", ["codex", "gemini"])
+def test_isolation_does_not_change_other_provider_commands(provider) -> None:
+    options = {"model": "test-model", "effort": "high"}
+    assert run_advisor.build_command(provider, "/bin/cli", 600, "Review", isolated=True, **options) == (
+        run_advisor.build_command(provider, "/bin/cli", 600, "Review", **options)
+    )
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex", "gemini"])
+@pytest.mark.parametrize("isolated", [False, True])
+def test_build_env_and_child_environment(tmp_path, monkeypatch, provider, isolated) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_PLUGIN_DIRS", "/test/plugins")
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "0")
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")
+    monkeypatch.setenv("ADVISOR_TEST_INHERITED", "preserved")
+    before = dict(os.environ)
+    env = run_advisor.build_env(provider, isolated=isolated)
+    expected = before.copy()
+    if provider == "claude" and isolated:
+        expected.pop("CLAUDE_CODE_PLUGIN_DIRS")
+        expected["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1"
+        expected["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+        assert env == expected
+    else:
+        assert env is None
+    assert dict(os.environ) == before
+
+    keys = ["CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "ADVISOR_TEST_INHERITED"]
+    script = f"import json, os; print(json.dumps({{key: os.environ.get(key) for key in {keys!r}}}))"
+    result = run_advisor.run_once([sys.executable, "-c", script], tmp_path, 10, env=env)
+    assert result["status"] == "ok"
+    assert json.loads(result["stdout"]) == {key: expected.get(key) for key in keys}
 
 
 def test_artifact_path_is_repo_local_and_stable() -> None:
@@ -426,6 +472,7 @@ def test_builds_provider_commands_with_optional_model_and_effort() -> None:
         "--sandbox",
         "read-only",
         "--ephemeral",
+        "--json",
         "--model",
         "o3",
         "-c",
@@ -500,6 +547,7 @@ def test_main_code_review_mode_sends_focus_and_writes_review_and_raw_log(
     assert run_advisor._unique_artifact(tmp_path / ".second-opinion" / "x.md").name == "x-2.md"
 
 
+@pytest.mark.parametrize("isolated", [False, True])
 @pytest.mark.parametrize(
     ("provider", "first_status", "session_id", "binary_name", "prefix", "repeats_prompt"),
     [
@@ -521,6 +569,7 @@ def test_retry_repeats_prompt_only_when_the_session_is_stateless(
     binary_name: str,
     prefix: str,
     repeats_prompt: bool,
+    isolated: bool,
 ) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     (tmp_path / ".gitignore").write_text(".second-opinion/\n", encoding="utf-8")
@@ -535,7 +584,14 @@ def test_retry_repeats_prompt_only_when_the_session_is_stateless(
     monkeypatch.setenv("PATH", f"{binary_dir}{os.pathsep}{os.environ['PATH']}")
     calls: list[tuple[list[str], str | None]] = []
 
-    def fake_run_once(command, repo_root, timeout_seconds, provider="", prompt_stdin=None, mode="opinion"):
+    def fake_run_once(command, repo_root, timeout_seconds, provider="", prompt_stdin=None, mode="opinion", env=None):
+        expected_env = run_advisor.build_env(provider, isolated=isolated)
+        assert env == expected_env
+        assert ("--strict-mcp-config" in command) is (provider == "claude" and isolated)
+        assert ("--setting-sources" in command) is (provider == "claude" and isolated)
+        if provider == "claude" and isolated:
+            assert command[command.index("--setting-sources") + 1] == "project,local"
+        assert "--bare" not in command
         calls.append((command, prompt_stdin))
         status = first_status if len(calls) == 1 else "ok"
         return {
@@ -551,7 +607,7 @@ def test_retry_repeats_prompt_only_when_the_session_is_stateless(
     monkeypatch.setattr(run_advisor, "run_once", fake_run_once)
     exit_status = run_advisor.main(
         ["--provider", provider, "--repo-root", str(tmp_path), "--task-file", str(task_file),
-         "--prompt-file", str(prompt_file), "--timeout-seconds", "10"]
+         "--prompt-file", str(prompt_file), "--timeout-seconds", "10", *(["--isolated"] if isolated else [])]
     )
     assert exit_status == 0 and json.loads(capsys.readouterr().out)["attempts"] == 2
     retry, retry_stdin = calls[1]
@@ -644,6 +700,129 @@ def test_codex_metrics_reports_wall_seconds_and_null_usage(
     assert "Wall seconds:" in review and "Cost (USD):" not in review and "Tokens:" not in review
 
 
+def test_parse_codex_single_turn_usage_and_answer() -> None:
+    events = [
+        {"type": "thread.started", "thread_id": "thread-1"},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Finding: solid."}},
+        {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 20}},
+    ]
+    answer, error, usage = run_advisor.parse_codex_json("\n".join(map(json.dumps, events)))
+    assert answer == "Finding: solid." and error is False
+    assert usage == {"turns": 1, "input_tokens": 100, "cache_read_tokens": 80, "output_tokens": 20,
+                     "cache_write_tokens": None, "cost_usd": None}
+
+
+def test_parse_codex_multiple_turns_uses_latest_agent_message_and_sums_usage() -> None:
+    events = [
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Earlier answer"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 20}},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Finding: final."}},
+        {"type": "item.completed", "item": {"type": "command_execution", "text": "tool output"}},
+        {"type": "item.started", "item": {"type": "agent_message", "text": "incomplete"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 50.0, "cached_input_tokens": 30, "output_tokens": 10}},
+    ]
+    answer, error, usage = run_advisor.parse_codex_json("\n".join(map(json.dumps, events)))
+    assert answer == "Finding: final." and error is False
+    assert usage == {"turns": 2, "input_tokens": 150, "cache_read_tokens": 110, "output_tokens": 30,
+                     "cache_write_tokens": None, "cost_usd": None}
+
+
+@pytest.mark.parametrize("stdout", [
+    "Finding: none.\n", "", '{"result": "ordinary JSON answer"}\n',
+    'Answer:\n{"type": "example", "text": "not an event"}\n',
+    '[]\nnull\n42\n"error"\n{"type": 123}\n{"type": ["turn.completed"]}',
+])
+def test_parse_codex_plain_text_and_unrelated_json_fall_back_unchanged(stdout) -> None:
+    assert run_advisor.parse_codex_json(stdout) == (
+        stdout, False, dict.fromkeys(run_advisor.METRIC_FIELDS)
+    )
+
+
+@pytest.mark.parametrize("invalid", [None, True, -1, 0.5, "12", float("nan"), float("inf"), 10**13])
+def test_parse_codex_ignores_invalid_metrics_and_malformed_events(invalid) -> None:
+    events = [
+        {"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 2}},
+        {"type": "turn.completed", "usage": {"input_tokens": invalid, "cached_input_tokens": invalid, "output_tokens": invalid}},
+        {"type": "turn.completed", "usage": []},
+        {"type": "item.completed", "item": []},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": 123}},
+    ]
+    stdout = "noise\n{bad JSON\n[]\n" + "\n".join(map(json.dumps, events))
+    answer, error, usage = run_advisor.parse_codex_json(stdout)
+    assert answer == "123" and error is False
+    assert usage == {"turns": 3, "input_tokens": 10, "cache_read_tokens": 0, "output_tokens": 2,
+                     "cache_write_tokens": None, "cost_usd": None}
+
+
+@pytest.mark.parametrize("text", [None, "", False])
+def test_parse_codex_latest_empty_message_replaces_earlier_answer(text) -> None:
+    events = [
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Earlier"}},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+    ]
+    answer, error, usage = run_advisor.parse_codex_json("\n".join(map(json.dumps, events)))
+    assert answer == "" and error is False
+    assert usage == dict.fromkeys(run_advisor.METRIC_FIELDS)
+
+
+@pytest.mark.parametrize(("kinds", "expected_error"), [
+    (["thread.started"], False),
+    (["turn.failed"], True),
+    (["turn.failed", "agent_message", "turn.completed"], True),
+    (["error"], True),
+    (["error", "agent_message"], True),
+    (["error", "turn.completed"], True),
+    (["agent_message", "error", "turn.completed"], True),
+    (["agent_message", "turn.completed", "error"], True),
+    (["error", "turn.completed", "agent_message"], True),
+    (["error", "command_execution", "turn.completed"], True),
+    (["error", "agent_message", "turn.completed"], False),
+    (["error", "agent_message", "error", "turn.completed"], True),
+])
+def test_parse_codex_failure_and_transient_error_recovery(kinds, expected_error) -> None:
+    events = [
+        {"type": "item.completed", "item": {"type": kind, "text": "Finding: done."}}
+        if kind in ("agent_message", "command_execution") else {"type": kind}
+        for kind in kinds
+    ]
+    _, error, usage = run_advisor.parse_codex_json("\n".join(map(json.dumps, events)))
+    assert error is expected_error
+    assert usage["turns"] == (kinds.count("turn.completed") or None)
+
+
+@pytest.mark.parametrize("kind", ["turn.failed", "error"])
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_run_once_codex_error_overrides_success_but_not_timeout(tmp_path, kind, timed_out) -> None:
+    stdout = json.dumps({"type": kind})
+    script = f"import time; print({stdout!r}, flush=True)" + ("; time.sleep(10)" if timed_out else "")
+    result = run_advisor.run_once([sys.executable, "-c", script], tmp_path, 0.5, provider="codex")
+    assert result["returncode"] == (124 if timed_out else 0)
+    assert result["status"] == ("timeout" if timed_out else "failed")
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "error", "message": "Codex request failed: service unavailable"},
+    {"type": "turn.failed", "error": {"message": "Codex request failed: service unavailable"}},
+])
+def test_failed_codex_preserves_jsonl_error_in_raw_log(tmp_path, event) -> None:
+    raw_stdout = json.dumps({"type": "thread.started", "thread_id": "thread-1"}) + "\n" + json.dumps(event) + "\n"
+    command = [sys.executable, "-c", f"print({raw_stdout!r}, end='')"]
+    result = run_advisor.run_once(command, tmp_path, 10, provider="codex")
+
+    assert result["status"] == "failed"
+    assert result["stdout"] == ""
+    assert result["raw_stdout"] == raw_stdout
+    artifact, log_path = run_advisor.write_artifact(
+        tmp_path / ".second-opinion" / "failure.md", "Review target", "codex", "Review", command, [result],
+    )
+    log = log_path.read_text(encoding="utf-8")
+    review = artifact.read_text(encoding="utf-8")
+    assert f"### Raw stdout\n\n`````text\n{raw_stdout}" in log
+    assert "Codex request failed: service unavailable" in log
+    assert "Codex request failed: service unavailable" not in review
+    assert "## Advisor Answer\n" in review and "(no output)" in review
+
+
 def _main_test_args(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider="codex", script=""):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     (tmp_path / ".gitignore").write_text(".second-opinion/\n", encoding="utf-8")
@@ -655,6 +834,76 @@ def _main_test_args(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider="c
     monkeypatch.setattr(run_advisor.shutil, "which", lambda _: str(binary))
     return ["--provider", provider, "--repo-root", str(tmp_path), "--task-file", str(source),
             "--prompt-file", str(source), "--timeout-seconds", "10"]
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_main_codex_jsonl_reports_metrics_without_counting_cached_tokens_twice(tmp_path, monkeypatch, capsys, isolated):
+    events = [
+        {"type": "thread.started", "thread_id": "thread-1"},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Earlier answer"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 20}},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Finding: final."}},
+        {"type": "turn.completed", "usage": {"input_tokens": 50, "cached_input_tokens": 30, "output_tokens": 10}},
+    ]
+    stdout = "\n".join(map(json.dumps, events))
+    args = _main_test_args(tmp_path, monkeypatch, "codex", (
+        "import sys\n"
+        'assert sys.argv[1:] == ["exec", "--sandbox", "read-only", "--ephemeral", "--json", "-"]\n'
+        'assert "already authorized" in sys.stdin.read()\n'
+        f"print({stdout!r})\n"
+    ))
+    assert run_advisor.main(args + (["--isolated"] if isolated else [])) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok" and payload["attempts"] == 1
+    assert payload["session_id"] is None
+    metrics = payload["metrics"]
+    assert metrics["turns"] == 2 and metrics["input_tokens"] == 150
+    assert metrics["cache_read_tokens"] == 110 and metrics["output_tokens"] == 30
+    assert metrics["cost_usd"] is None and metrics["cache_write_tokens"] is None
+    review = Path(payload["artifact"]).read_text()
+    assert "Turns: `2`" in review and "Tokens: `180`" in review
+    assert "Cost (USD):" not in review
+    assert "Finding: final." in review and "Earlier answer" not in review and "item.completed" not in review
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_main_claude_isolation_reaches_child_and_protocol_retry(tmp_path, monkeypatch, capsys, isolated):
+    monkeypatch.setenv("CLAUDE_CODE_PLUGIN_DIRS", "/test/plugins")
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "0")
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")
+    monkeypatch.setenv("ADVISOR_TEST_INHERITED", "preserved")
+    script = (
+        "import json, os, sys\nfrom pathlib import Path\n"
+        "counter = Path('calls')\nretry = counter.exists()\n"
+        'expected = ["-p", "--permission-mode", "plan", "--output-format", "json"]\n'
+        f"isolated = {isolated!r}\n"
+        "if isolated:\n"
+        '    expected += ["--strict-mcp-config", "--setting-sources", "project,local"]\n'
+        '    assert "CLAUDE_CODE_PLUGIN_DIRS" not in os.environ\n'
+        "else:\n"
+        '    assert os.environ["CLAUDE_CODE_PLUGIN_DIRS"] == "/test/plugins"\n'
+        'assert os.environ["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == ("1" if isolated else "0")\n'
+        'assert os.environ["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == ("1" if isolated else "0")\n'
+        'assert os.environ["ADVISOR_TEST_INHERITED"] == "preserved"\n'
+        'expected += ["--model", "sonnet", "--effort", "high"]\n'
+        'if retry: expected += ["--resume", "aaaa1111"]\n'
+        "assert sys.argv[1:] == expected\n"
+        "prompt = sys.stdin.read()\n"
+        'assert ("Protocol correction:" if retry else "already authorized") in prompt\n'
+        "counter.write_text('called')\n"
+        'print(json.dumps({"result": "Finding: solid." if retry else "Shall I proceed?", "session_id": "aaaa1111"}))\n'
+    )
+    args = _main_test_args(tmp_path, monkeypatch, "claude", script)
+    args += ["--model", "sonnet", "--effort", "high"] + (["--isolated"] if isolated else [])
+    assert run_advisor.main(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok" and payload["attempts"] == 2
+    assert payload["session_id"] == "aaaa1111"
+    assert "Finding: solid." in Path(payload["artifact"]).read_text()
+    assert "Status: `protocol`" in Path(payload["raw_log"]).read_text()
+    assert os.environ["CLAUDE_CODE_PLUGIN_DIRS"] == "/test/plugins"
+    assert os.environ["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "0"
+    assert os.environ["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "0"
 
 
 @pytest.mark.parametrize("provider", ["codex", "claude"])
@@ -775,7 +1024,7 @@ def test_retry_shares_monotonic_deadline(tmp_path, monkeypatch, capsys, status, 
     monkeypatch.setattr(run_advisor.time, "monotonic", lambda: next(clock))
     calls = []
 
-    def fake_run(command, repo_root, timeout_seconds, provider="", prompt_stdin=None, mode="opinion"):
+    def fake_run(command, repo_root, timeout_seconds, provider="", prompt_stdin=None, mode="opinion", env=None):
         calls.append((command, timeout_seconds))
         return {"status": status if len(calls) == 1 else "ok", "returncode": 0,
                 "stdout": "Review", "stderr": "", "session_id": None,

@@ -1,7 +1,7 @@
 ---
 name: second-opinion
 metadata:
-  version: "0.12.1"
+  version: "0.13.0"
 description: Asks Claude, Anthropic, Codex, OpenAI, Gemini, Google, or Antigravity through installed local CLIs and saves a repository-local audit artifact. Use for an explicitly requested external-model second opinion, critique, brainstorm, review, or research pass.
 ---
 
@@ -69,8 +69,13 @@ python3 <skill-dir>/scripts/run_advisor.py \
   [--model <model>] \
   [--effort <low|medium|high|xhigh|max>] \
   [--mode code-review] \
+  [--isolated] \
   [--resume <session_id>]
 ```
+
+The optional `--isolated` flag defaults to false. For Claude, it limits settings to project and local sources, disables configured MCP servers, plugin directory injection, CLAUDE.md loading and automatic memory, and preserves OAuth or subscription login. It applies to the first attempt and any retry. Codex and Gemini are unchanged by this flag. See `references/runner-and-artifact.md` for the exact command and child environment.
+
+Codex runs with `--json`. The runner extracts the latest completed agent message and sums CLI-reported turns, input tokens, cached input tokens and output tokens across completed turns. Cached input is already included in Codex input tokens, so the artifact token total counts it once. Unreported cost and cache writes stay null; plain-text output remains supported.
 
 For a review of a diff or a `delegate-code` bundle, pass `--mode code-review`. The runner then tells the advisor to stay on the diff and the code it touches and not to run tests, builds or installs, which is what usually makes a review time out. Keep the 600 s default when the host permits.
 Allow host Bash timeout headroom for cleanup and artifact writing: run in the background when supported, or if the foreground tool cap is at or below the runner's 600 s default, pass `--timeout-seconds` at least 30 s below that cap.

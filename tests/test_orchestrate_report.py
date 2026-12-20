@@ -22,10 +22,10 @@ class OrchestrateReportTest(unittest.TestCase):
         self.assertIn(REPORT_SENTENCE, SKILL)
 
     def test_versions(self):
-        self.assertEqual(re.search(r'version: "([^"]+)"', SKILL).group(1), "0.6.2")
+        self.assertEqual(re.search(r'version: "([^"]+)"', SKILL).group(1), "0.6.3")
         catalog = json.loads((ROOT / "site/catalog.json").read_text())
         entry = next(s for s in catalog["skills"] if s["id"] == "orchestrate")
-        self.assertEqual(entry["version"], "0.6.2")
+        self.assertEqual(entry["version"], "0.6.3")
 
     def test_per_task_roles_and_swap(self):
         self.assertIn("per-task routing", SKILL)

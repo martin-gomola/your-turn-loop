@@ -1,7 +1,7 @@
 ---
 name: delegate-code
 metadata:
-  version: "0.19.0"
+  version: "0.20.0"
 description: Delegates a scoped implementation task to a local Codex, Claude Code or Antigravity CLI in its own git worktree, then reviews the diff and the returned Outcome and Next step. Use when the user asks to hand coding work to Codex, Claude or Antigravity from another agent. Avoid for read-only opinions, image generation, or work the current agent should do itself.
 ---
 
@@ -32,6 +32,10 @@ Use the worker the user names. If the user names none, ask, or pick `codex` for 
 The runner does not replace any rule below. The caller still writes the brief and reviews the diff. The runner never runs the check on its own: the worker may have edited the check's files (`Makefile`, tests, config), and the check runs with your permissions, so inspect those edits before `check`. The runner never retries on its own, even when `check` fails. The caller passes `--full-access`, `--confirm` or a spend cap only after the user approves it. A `null` `worker_status`, `outcome` or `next_step` means the run is unverified.
 
 `start` records the worktree's exact `base_commit`; `bundle` and `apply` refuse if worktree `HEAD` moved. Legacy notes without it use `HEAD`. Patch, file-list and stats diffs use `--no-ext-diff --no-textconv`, including deltas, so external diff and textconv helpers cannot run or alter the review.
+
+Pass the brief's file list as repeatable `start --allowed-path '<path or glob>'` entries. The runner normalizes and stores them, refuses overlap with another live scoped delegation, and keeps them on `resume`. `*` and `?` stay within a path segment; `**` spans zero or more segments. `status` and `bundle` report `allowed_paths` and `out_of_scope_files` for scoped runs, plus `touched_check_files` when tests, check configuration or rules changed. Review these flags before running the check; scope patterns record and report the boundary.
+
+Each bundle atomically writes `manifest.json` beside `brief.md`, `final.md` and `diff.patch`. Pass it to the reviewer: it records the worker, fingerprint, base commit, prior fingerprint for delta review, changed files, diff stats, scope and check-file flags, base rules, last check result and sibling bundle filenames. Its size is included in `bundle_bytes`.
 
 `bundle` exports changed rules files as pre-worker bytes under `.delegate-code/<slug>.review/base-rules/` and lists their relative paths in `base_rules_files` when present. It covers nested `AGENTS.md`, `CLAUDE.md` and `.cursor/rules/`, plus root `.cursorrules` and `.github/copilot-instructions.md`. Newly added rules have no base snapshot; each bundle removes stale snapshots and refuses a symlinked snapshot directory.
 
@@ -117,8 +121,8 @@ Once the user asks for the delegation, these steps need no further approval: rea
    - `BLOCKED`: report the blocker and stop. Do not retry the same worker with the same brief.
 8. **Verify it yourself.** The caller does not rely on the worker's report:
    - check scope with `git -C .delegate-code/<slug> status --short` and `git -C .delegate-code/<slug> diff --no-ext-diff --no-textconv HEAD` (which covers both unstaged edits and any manually staged files, while `git status --short` lists new `??` files), and confirm that `git status --short` in the main checkout shows no new changes; if the worker committed and moved `HEAD`, `bundle` refuses, so inspect `git -C .delegate-code/<slug> log <base_commit>..HEAD`;
-   - list and review every changed file outside the brief's allowed file list, even when the edit looks harmless;
-   - if the diff touches any file the check depends on, review those edits before running anything, report them, and confirm that no test was weakened, skipped or deleted and no check file runs unexpected commands;
+   - list and review every changed file outside the brief's allowed file list, even when the edit looks harmless; use `out_of_scope_files` when the run has stored scope patterns;
+   - if the diff touches any file the check depends on, review those edits before running anything, report them, and confirm that no test was weakened, skipped or deleted and no check file runs unexpected commands; start with `touched_check_files` and inspect other dependencies too;
    - review the diff against the brief; check callers, compatibility paths and tests before accepting code deletions or simplifications;
    - only then run `check --slug <slug>` (when a repo-local check command applies) and compare it with the step 4 baseline; on `passed: false`, start from `failure_excerpt`, read the `$TASK/check.log` lines its pointers name, and read more of `$TASK/check.log` when a kept line ends in `[...]` or needs more context.
 

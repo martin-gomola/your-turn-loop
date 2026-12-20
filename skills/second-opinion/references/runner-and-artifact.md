@@ -8,6 +8,7 @@ Load this reference when inspecting provider CLI flags, recovery behavior, or th
 
 ```bash
 claude -p --permission-mode plan --output-format json \
+  [--strict-mcp-config --setting-sources project,local] \
   [--model <model>] [--effort <level>] [--resume <session_id>]
 # prompt piped on stdin
 ```
@@ -18,10 +19,16 @@ agy --mode plan --sandbox --print-timeout 600s \
 ```
 
 ```bash
-codex exec --sandbox read-only --ephemeral \
+codex exec --sandbox read-only --ephemeral --json \
   [--model <model>] [-c model_reasoning_effort="<level>"] -
 # prompt piped on stdin
 ```
+
+The runner's boolean `--isolated` flag defaults to false and affects only Claude. It adds `--strict-mcp-config` and `--setting-sources project,local` on the first attempt and any retry. The child receives a copy of the current environment without `CLAUDE_CODE_PLUGIN_DIRS`, with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`. This disables configured MCP servers, plugin directory injection, CLAUDE.md loading and automatic memory while retaining project and local settings, plan permissions, JSON output, model, effort, resume and OAuth or subscription login. Never pass `--bare`, which breaks subscription OAuth login. Without isolation, or with Codex or Gemini, the child inherits the environment unchanged.
+
+Codex JSONL is recognized only when an object has a string `type` beginning with `thread.`, `turn.` or `item.`, or equal to `error`. Other output is preserved as plain text, including unrelated JSON. The latest `item.completed` agent message supplies the answer. Completed turns are counted, and their reported input, cached input and output tokens are summed. Cost and cache write tokens remain null. The artifact's token total adds input and output tokens only for Codex, because cached input is already included; other providers also add separately reported cache reads and writes.
+
+Every Codex `turn.failed` makes the attempt fail. An `error` event also fails unless a subsequent completed agent message and completed turn recover it. A timeout retains its status even if failure events were emitted.
 
 Never replace the runner with `eval`, interpolate the prompt into a shell program, enable dangerous permission bypasses, or allow the advisor to write to the workspace. Remove only the temporary task and prompt files after the runner exits.
 

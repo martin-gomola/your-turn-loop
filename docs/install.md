@@ -50,6 +50,16 @@ activation; review that request in the client.
 
 ### The skill appears twice
 
+From this repository, run a read-only scan of installed skills:
+
+```bash
+python3 scripts/check_install.py
+python3 scripts/check_install.py --project /path/to/project
+```
+
+The report groups shared symlinks and flags distinct copies or versions that
+differ from the catalog. It does not change installed files.
+
 Keep one installation per agent. Check both project and global installations.
 If another setup already manages the skill, use that setup to update it.
 Remove only the duplicate skill you own, never an entire shared skill directory.

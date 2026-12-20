@@ -136,6 +136,7 @@ def build_command(
     resume: str | None = None,
     model: str | None = None,
     effort: str | None = None,
+    isolated: bool = False,
 ) -> list[str]:
     if provider == "claude":
         # The session is saved so a later call can continue it with --resume <session_id>.
@@ -147,6 +148,7 @@ def build_command(
             "plan",
             "--output-format",
             "json",
+            *(["--strict-mcp-config", "--setting-sources", "project,local"] if isolated else []),
             *(["--model", model] if model else []),
             *(["--effort", effort] if effort else []),
             *(["--resume", resume] if resume else []),
@@ -168,19 +170,29 @@ def build_command(
             f"-p={prompt}",
         ]
     if provider == "codex":
-        # Plain-text mode prints only the final message on stdout; progress goes to stderr.
-        # `-` reads the prompt from stdin.
+        # JSONL reports the final message and usage; `-` reads the prompt from stdin.
         return [
             binary,
             "exec",
             "--sandbox",
             "read-only",
             "--ephemeral",
+            "--json",
             *(["--model", model] if model else []),
             *(["-c", f'model_reasoning_effort="{effort}"'] if effort else []),
             "-",
         ]
     raise AdvisorError(f"unsupported provider: {provider}")
+
+
+def build_env(provider: str, isolated: bool = False) -> dict[str, str] | None:
+    if provider != "claude" or not isolated:
+        return None
+    env = os.environ.copy()
+    env.pop("CLAUDE_CODE_PLUGIN_DIRS", None)
+    env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] = "1"
+    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    return env
 
 
 def artifact_path(repo_root: Path, provider: str, task: str, now: datetime) -> Path:
@@ -282,6 +294,46 @@ def parse_claude_json(stdout: str) -> tuple[str, str | None, bool, bool, dict[st
     return str(data.get("result") or ""), data.get("session_id"), data.get("is_error") is True, refused, parsed_usage
 
 
+def parse_codex_json(stdout: str) -> tuple[str, bool, dict[str, int | float | None]]:
+    """Extract the latest agent message, error state and reported usage from Codex JSONL."""
+    usage: dict[str, int | float | None] = {key: None for key in METRIC_FIELDS}
+    answer = ""
+    recognized = failed = pending_error = recovery_message = False
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if not isinstance(kind, str) or not (kind.startswith(("thread.", "turn.", "item.")) or kind == "error"):
+            continue
+        recognized = True
+        if kind == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                answer = str(item.get("text") or "")
+                recovery_message = True
+        elif kind == "turn.completed":
+            usage["turns"] = int(usage["turns"] or 0) + 1
+            reported = event.get("usage") if isinstance(event.get("usage"), dict) else {}
+            for key, source in (("input_tokens", "input_tokens"),
+                                ("cache_read_tokens", "cached_input_tokens"),
+                                ("output_tokens", "output_tokens")):
+                value = _number(reported.get(source), int)
+                if value is not None:
+                    usage[key] = int(usage[key] or 0) + value
+            if recovery_message:
+                pending_error = False
+        elif kind == "turn.failed":
+            failed = True
+        elif kind == "error":
+            pending_error = True
+            recovery_message = False
+    return (answer, failed or pending_error, usage) if recognized else (stdout, False, usage)
+
+
 def _stop_process_group(pid: int, grace_seconds: float = 0.2) -> None:
     """Terminate remaining group members, including children of an exited CLI."""
     try:
@@ -302,6 +354,7 @@ def run_once(
     provider: str = "",
     prompt_stdin: str | None = None,
     mode: str = "opinion",
+    env: dict[str, str] | None = None,
 ) -> dict[str, object]:
     # Own process group and bounded stdin: a timeout kills the CLI and every child it
     # started, and the CLI can never block waiting for terminal input.
@@ -314,6 +367,7 @@ def run_once(
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        env=env,
     )
     try:
         stdout, stderr = process.communicate(input=prompt_stdin, timeout=timeout_seconds)
@@ -341,8 +395,11 @@ def run_once(
     session_id = None
     is_error = refused = False
     usage: dict[str, int | float | None] = {key: None for key in METRIC_FIELDS}
+    raw_stdout = stdout
     if provider == "claude":
         stdout, session_id, is_error, refused, usage = parse_claude_json(stdout)
+    elif provider == "codex":
+        stdout, is_error, usage = parse_codex_json(stdout)
     status = classify_result(returncode, stdout, stderr, timed_out, provider, mode)
     if refused and status != "timeout":
         status = "refusal"
@@ -352,6 +409,7 @@ def run_once(
         "status": status,
         "returncode": returncode,
         "stdout": stdout,
+        "raw_stdout": raw_stdout,
         "stderr": stderr,
         "session_id": session_id,
         "wall_seconds": wall_seconds,
@@ -531,9 +589,13 @@ def _write_reserved_artifact(
     log_path = raw_log_path(path)
     final = attempts[-1]
     summary_metrics = metrics if metrics is not None else aggregate_metrics(attempts)
+    # Codex input tokens already include cached input; other providers report it separately.
+    token_fields = ("input_tokens", "output_tokens") if provider == "codex" else (
+        "input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens"
+    )
     token_parts = [
         summary_metrics[key]
-        for key in ("input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens")
+        for key in token_fields
         if summary_metrics.get(key) is not None
     ]
     action = {
@@ -613,7 +675,7 @@ def _write_reserved_artifact(
                 "### Raw stdout",
                 "",
                 "`````text",
-                str(attempt["stdout"]),
+                str(attempt.get("raw_stdout", attempt["stdout"])),
                 "`````",
                 "",
                 "### Raw stderr",
@@ -639,6 +701,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume", help="continue an earlier claude session by its session_id")
     parser.add_argument("--model", help="optional provider model name or alias")
     parser.add_argument("--effort", choices=EFFORT_LEVELS, help="optional provider reasoning effort level")
+    parser.add_argument("--isolated", action="store_true", help="isolate Claude from user configuration and memory")
     parser.add_argument(
         "--mode",
         choices=MODES,
@@ -679,11 +742,13 @@ def main(argv: list[str] | None = None) -> int:
             args.resume,
             args.model,
             args.effort,
+            isolated=args.isolated,
         )
         prompt_stdin = None if args.provider == "gemini" else final_prompt
         deadline = time.monotonic() + args.timeout_seconds
         attempts = [
-            run_once(command, repo_root, args.timeout_seconds, args.provider, prompt_stdin, args.mode)
+            run_once(command, repo_root, args.timeout_seconds, args.provider, prompt_stdin, args.mode,
+                     env=build_env(args.provider, isolated=args.isolated))
         ]
         # A retry continues the same conversation, so the caller ends up with one session id.
         session = attempts[-1]["session_id"] or args.resume
@@ -716,10 +781,12 @@ def main(argv: list[str] | None = None) -> int:
                 session,
                 args.model,
                 args.effort,
+                isolated=args.isolated,
             )
             retry_stdin = None if args.provider == "gemini" else retry_prompt
             attempts.append(
-                run_once(command, repo_root, remaining, args.provider, retry_stdin, args.mode)
+                run_once(command, repo_root, remaining, args.provider, retry_stdin, args.mode,
+                         env=build_env(args.provider, isolated=args.isolated))
             )
 
         metrics = aggregate_metrics(attempts)

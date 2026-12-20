@@ -296,7 +296,7 @@ def test_codex_start_resume_bundle_apply_cleanup(env, capsys) -> None:
 
     code, status = call(capsys, "status", "--repo-root", str(repo))
     entry = status["delegations"][0]
-    assert entry["state"] == "finished" and entry["changed_files"] == ["?? feature.txt"]
+    assert entry["state"] == "finished" and entry["changed_files"] == ["feature.txt"]
     assert entry["last_event"] == {"type": "item.completed", "summary": "pytest -q"}
 
     code, bundle = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
@@ -2054,7 +2054,7 @@ def test_bundle_reports_diff_stats_and_exact_bundle_bytes(env, capsys) -> None:
         "totals": {"files": 4, "insertions": 5, "deletions": 1, "binary_files": 1},
     }
     review = repo / ".delegate-code" / "feat.review"
-    assert out["bundle_bytes"] == {name: (review / name).stat().st_size for name in ("brief.md", "final.md", "diff.patch")}
+    assert out["bundle_bytes"] == {name: (review / name).stat().st_size for name in ("brief.md", "final.md", "diff.patch", "manifest.json")}
     expected = subprocess.run(["git", "-C", str(worktree), "diff", "--binary", "HEAD", out["fingerprint"]],
                               check=True, capture_output=True).stdout
     assert (review / "diff.patch").read_bytes() == expected  # verbatim
@@ -2062,7 +2062,7 @@ def test_bundle_reports_diff_stats_and_exact_bundle_bytes(env, capsys) -> None:
     (worktree / "later.txt").write_text("x\ny\n")
     code, second = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo),
                         "--since-fingerprint", out["fingerprint"])
-    assert code == 0 and set(second["bundle_bytes"]) == {"brief.md", "final.md", "diff.patch", "delta.patch"}
+    assert code == 0 and set(second["bundle_bytes"]) == {"brief.md", "final.md", "diff.patch", "delta.patch", "manifest.json"}
     assert all(size == (review / name).stat().st_size for name, size in second["bundle_bytes"].items())
     assert second["diff_stats"]["totals"] == {"files": 5, "insertions": 7, "deletions": 1, "binary_files": 1}
     expected = subprocess.run(["git", "-C", str(worktree), "diff", "--binary", "HEAD", second["fingerprint"]],
@@ -2070,3 +2070,379 @@ def test_bundle_reports_diff_stats_and_exact_bundle_bytes(env, capsys) -> None:
     delta = subprocess.run(["git", "-C", str(worktree), "diff", "--binary", out["fingerprint"], second["fingerprint"]],
                            check=True, capture_output=True).stdout
     assert (review / "diff.patch").read_bytes() == expected and (review / "delta.patch").read_bytes() == delta
+
+
+# ---------------------------------------------------------------- scope reservations and review manifests
+
+
+@pytest.mark.parametrize("bad", [
+    "", " ", "/abs", "..", "../src", "src/../file.py", "./../file.py", "\\abs", "src\\file.py",
+    "src/\0bad", "src/\nbad", "src/\rbad", "src/\tbad", "src/\x1fbad", "src/\x7fbad", "src/\x9fbad",
+    "src/\u2028bad", "src/\u2029bad", ".", "./", ".///./",
+])
+def test_allowed_path_validation_precedes_repo_changes(env, capsys, bad) -> None:
+    code, out = start(env, capsys, "codex", "feat", "--allowed-path", bad)
+    assert code == rw.ERROR_EXIT_CODE and "--allowed-path" in out["error"]
+    assert not (env["repo"] / ".delegate-code").exists()
+    assert run_git(env["repo"], "branch", "--list", "delegate-code/*") == ""
+
+
+@pytest.mark.parametrize("bad", [None, 42, ["src"]])
+def test_allowed_path_requires_strings(bad) -> None:
+    with pytest.raises(rw.RunnerError, match="--allowed-path"):
+        rw.normalize_allowed_paths([bad])
+
+
+def test_allowed_paths_normalize_deduplicate_and_survive_resume(env, capsys) -> None:
+    assert rw.parse_args(["start", "--slug", "feat", "--worker", "codex", "--task-dir", "/tmp"]).allowed_path == []
+    assert start(env, capsys, "codex", "feat", "--allowed-path", "./src//**", "--allowed-path", "src/**",
+                 "--allowed-path", "././tests///test_?.py", "--allowed-path", "feature.txt")[0] == 0
+    expected = ["src/**", "tests/test_?.py", "feature.txt"]
+    layout = rw.Layout(env["repo"], "feat")
+    assert json.loads(rw.read_note(layout)["allowed_paths"]) == expected
+    assert resume(env, capsys, "feat", "codex")[0] == 0
+    assert json.loads(rw.read_note(layout)["allowed_paths"]) == expected
+
+
+@pytest.mark.parametrize("path,pattern,expected", [
+    ("skills/a.py", "skills/**", True), ("skills/a/b.py", "skills/**", True), ("skills", "skills/**", True),
+    ("a.py", "**/*.py", True), ("x/y/a.py", "**/*.py", True), ("a.py", "*.py", True),
+    ("x/a.py", "*.py", False), ("a/b.py", "*/*.py", True), ("a/b/c.py", "*/*.py", False),
+    ("src/a.py", "src/?.py", True), ("src/ab.py", "src/?.py", False), ("a/b", "a?b", False),
+    ("src/a/b.py", "src/**/b.py", True), ("src/b.py", "src/**/b.py", True),
+    ("src/a/b.txt", "src/**/b.py", False), ("Src/a.py", "src/**", False),
+    (".hidden.py", "*.py", True), ("src/a.py", "src/[ab].py", True),
+    ("x/a/y/b.py", "**/a/**/b.py", True), ("a/b.py", "**/a/**/b.py", True),
+])
+def test_path_matches_allowed_posix_globs(path, pattern, expected) -> None:
+    assert rw.path_matches_allowed(path, [pattern]) is expected
+    assert rw.path_matches_allowed(path, []) is False
+    assert rw.path_matches_allowed(path, ["unrelated", pattern]) is expected
+
+
+@pytest.mark.parametrize("left,right", [
+    ("src/a.py", "src/a.py"), ("src/**", "src/a.py"), ("src/**", "src/sub/**"),
+    ("src/*.py", "src/foo.py"), ("src/?.py", "src/a.py"),
+    ("src/*/a.py", "src/sub/*.py"), ("**/*.py", "lib/**"),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_start_rejects_live_overlapping_scope(env, capsys, left, right, reverse) -> None:
+    if reverse:
+        left, right = right, left
+    write_note(env["repo"], "other", env["task"], pid=str(os.getpid()), status="ok", allowed_paths=json.dumps([right]))
+    code, out = start(env, capsys, "codex", "feat", "--allowed-path", left)
+    assert code == rw.ERROR_EXIT_CODE
+    assert all(value in out["error"] for value in ("other", left, right))
+    assert not (env["repo"] / ".delegate-code" / "feat").exists()
+    assert not (env["root"] / "argv.log").exists()
+
+
+def test_simultaneous_starts_reserve_overlapping_scope_once(env, monkeypatch) -> None:
+    import threading
+
+    barrier = threading.Barrier(2)
+    rejected = threading.Event()
+    results: list[object] = []
+
+    def execute_reserved(layout, note, *args):
+        assert rw.read_note(layout)["allowed_paths"] == json.dumps(["src/**"])
+        assert rw.pid_alive(rw.read_note(layout)["pid"])
+        assert rejected.wait(10), "second start did not reject while the first held its scope"
+        return {"status": "reserved", "slug": layout.slug}
+
+    monkeypatch.setattr(rw, "execute", execute_reserved)
+
+    def run(slug):
+        task = env["root"] / slug
+        task.mkdir()
+        (task / "brief.md").write_text("Edit src.\n")
+        args = rw.parse_args([
+            "start", "--slug", slug, "--worker", "codex", "--task-dir", str(task),
+            "--repo-root", str(env["repo"]), "--binary", str(env["bin"] / "codex"),
+            "--allowed-path", "src/**",
+        ])
+        barrier.wait()
+        try:
+            results.append(rw.cmd_start(args))
+        except Exception as exc:
+            results.append(exc)
+            rejected.set()
+
+    threads = [threading.Thread(target=run, args=(slug,), daemon=True) for slug in ("one", "two")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+    assert all(not thread.is_alive() for thread in threads)
+    errors = [result for result in results if isinstance(result, rw.RunnerError)]
+    assert len(results) == 2 and len(errors) == 1, results
+    assert "scope overlaps running delegation" in str(errors[0])
+    assert len(list((env["repo"] / ".delegate-code").glob("*.run"))) == 1
+    assert len(run_git(env["repo"], "branch", "--list", "delegate-code/*").splitlines()) == 1
+
+
+@pytest.mark.parametrize("state", ["finished", "abandoned"])
+def test_start_allows_scope_overlap_with_idle_delegations(env, capsys, state, tmp_path) -> None:
+    other_task = tmp_path / "other-task"
+    other_task.mkdir()
+    if state == "finished":
+        (other_task / "last.md").write_text("done\n")
+    write_note(env["repo"], "other", other_task, pid="", started="2020-01-01T00:00:00Z",
+               allowed_paths=json.dumps(["src/**"]))
+    assert rw.inspect(rw.Layout(env["repo"], "other"))["state"] == state
+    assert start(env, capsys, "codex", "feat", "--allowed-path", "src/foo.py")[0] == 0
+
+
+@pytest.mark.parametrize("other,new", [
+    (["src/**"], ["tests/**"]), (["src/a.py"], ["src/b.py"]), (["src/**"], ["src2/**"]),
+    ([], ["src/**"]), (["src/**"], []), (["src/*.py"], ["docs/*.py"]),
+])
+def test_start_allows_disjoint_or_unspecified_live_scope(env, capsys, other, new) -> None:
+    write_note(env["repo"], "other", env["task"], pid=str(os.getpid()), allowed_paths=json.dumps(other))
+    flags = [value for pattern in new for value in ("--allowed-path", pattern)]
+    assert start(env, capsys, "codex", "feat", *flags)[0] == 0
+
+
+@pytest.mark.parametrize("path", [
+    "AGENTS.md", "sub/CLAUDE.md", ".cursor/rules/local.mdc", ".cursorrules", ".github/copilot-instructions.md",
+    "Makefile", "nested/Makefile", "GNUmakefile", "pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini",
+    "web/package.json", "rust/Cargo.toml", "server/go.mod", "tests/helper.txt", "src/test/data/file.json",
+    "test_worker.py", "src/worker_test.py", "web/foo.test.tsx", "web/foo.spec.js", "sub/conftest.py",
+])
+def test_is_check_or_rules_file(path) -> None:
+    assert rw.is_check_or_rules_file(path)
+
+
+@pytest.mark.parametrize("path", [
+    "src/main.py", "contest/data.json", "testdata/helper.txt", "tests.txt", "package.json.bak", "foo_test.js",
+    "test_worker.txt", "myMakefile", "config.toml", "notes/AGENTS.md.bak",
+])
+def test_is_not_check_or_rules_file(path) -> None:
+    assert not rw.is_check_or_rules_file(path)
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_bundle_status_scope_checks_and_manifest(env, capsys, scoped) -> None:
+    repo = env["repo"]
+    (repo / "AGENTS.md").write_text("original rules\n")
+    run_git(repo, "add", "AGENTS.md")
+    run_git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "rules")  # pii:allow
+    flags = ["--allowed-path", "src/**", "--allowed-path", "feature.txt"] if scoped else []
+    assert start(env, capsys, "codex", "feat", *flags)[0] == 0
+    layout = rw.Layout(repo, "feat")
+    paths = ["AGENTS.md", "Makefile", "tests/helper.txt", "src/main.py", "docs/notes with spaces.md", "src/tab\tname.py", "src/new\nline.py"]
+    for path in paths:
+        file = layout.worktree / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("changed\n")
+    # A staged deletion and staged addition must be reported along with unstaged and untracked paths.
+    run_git(layout.worktree, "rm", "README.md")
+    run_git(layout.worktree, "add", "Makefile")
+    changed = sorted([*paths, "README.md", "feature.txt"])
+    touched = ["AGENTS.md", "Makefile", "tests/helper.txt"]
+    outside = ["AGENTS.md", "Makefile", "README.md", "docs/notes with spaces.md", "tests/helper.txt"] if scoped else []
+    index = Path(run_git(layout.worktree, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
+    before_index = index.read_bytes()
+    before_files = sorted(file.relative_to(layout.worktree) for file in layout.worktree.rglob("*") if file.is_file())
+    for command in ("status", "bundle"):
+        code, result = call(capsys, command, "--slug", "feat", "--repo-root", str(repo))
+        assert code == 0, result
+        entry = result["delegations"][0] if command == "status" else result
+        assert entry["changed_files"] == changed
+        assert entry["touched_check_files"] == touched
+        if scoped:
+            assert entry["allowed_paths"] == ["src/**", "feature.txt"]
+            assert entry["out_of_scope_files"] == outside
+        else:
+            assert "allowed_paths" not in entry and "out_of_scope_files" not in entry
+        assert index.read_bytes() == before_index
+        assert sorted(file.relative_to(layout.worktree) for file in layout.worktree.rglob("*") if file.is_file()) == before_files
+    manifest_path = layout.review / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest == {
+        "slug": "feat", "worker": "codex", "fingerprint": result["fingerprint"],
+        "base_commit": rw.read_note(layout)["base_commit"], "since_fingerprint": None,
+        "changed_files": changed, "diff_stats": result["diff_stats"],
+        "allowed_paths": ["src/**", "feature.txt"] if scoped else [], "out_of_scope_files": outside,
+        "touched_check_files": touched, "base_rules_files": ["AGENTS.md"], "last_check": None,
+        "bundle_files": ["brief.md", "diff.patch", "final.md"],
+    }
+    assert manifest_path.read_text() == json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    assert result["bundle_bytes"]["manifest.json"] == manifest_path.stat().st_size
+    (layout.worktree / "feature.txt").write_text("corrected\n")
+    assert check(env, capsys, "feat", "--check-cmd", "true")[0] == 0
+    # A planted manifest link must be replaced without changing its target.
+    target = env["root"] / "external-manifest"
+    target.write_text("keep\n")
+    manifest_path.unlink()
+    manifest_path.symlink_to(target)
+    code, delta = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo),
+                       "--since-fingerprint", result["fingerprint"])
+    assert code == 0 and delta["delta_files"] == ["feature.txt"]
+    assert target.read_text() == "keep\n" and not manifest_path.is_symlink()
+    second = json.loads(manifest_path.read_text())
+    assert second == {
+        **manifest, "fingerprint": delta["fingerprint"], "since_fingerprint": result["fingerprint"],
+        "diff_stats": delta["diff_stats"], "bundle_files": ["brief.md", "delta.patch", "diff.patch", "final.md"],
+        "last_check": json.loads(rw.read_note(layout)["last_check"]),
+    }
+    assert set(delta["bundle_bytes"]) == {*second["bundle_files"], "manifest.json"}
+    assert all(size == (layout.review / name).stat().st_size for name, size in delta["bundle_bytes"].items())
+
+
+@pytest.mark.parametrize("last_check", [None, "not-json", "[]", "false"])
+def test_legacy_scope_note_and_missing_or_invalid_check_manifest(env, capsys, last_check) -> None:
+    assert start(env, capsys)[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    note = rw.read_note(layout)
+    note.pop("allowed_paths")
+    if last_check is not None:
+        note["last_check"] = last_check
+    rw.write_note(layout, note)
+    code, status = call(capsys, "status", "--slug", "feat", "--repo-root", str(env["repo"]))
+    assert code == 0 and "allowed_paths" not in status["delegations"][0]
+    assert "touched_check_files" not in status["delegations"][0]
+    code, bundle = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(env["repo"]))
+    assert code == 0 and "allowed_paths" not in bundle and "touched_check_files" not in bundle
+    manifest = json.loads((layout.review / "manifest.json").read_text())
+    assert manifest["allowed_paths"] == manifest["out_of_scope_files"] == manifest["touched_check_files"] == []
+    assert manifest["base_rules_files"] == [] and manifest["last_check"] is None
+
+
+@pytest.mark.parametrize("worker,name", [
+    ("codex", "worker.log"), ("claude", "worker.log"), ("agy", "worker.log"),
+    ("codex", "events.jsonl"), ("codex", "last.md"), ("codex", "result.json"),
+])
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+def test_start_preflights_output_paths_before_reserving_note(env, capsys, worker, name, kind) -> None:
+    external = env["root"] / "external-output"
+    external.write_bytes(b"preserve external bytes\n")
+    output = env["task"] / name
+    if kind == "symlink":
+        output.symlink_to(external)
+    else:
+        output.mkdir()
+    code, out = start(env, capsys, worker)
+    assert code == rw.ERROR_EXIT_CODE and ("escapes" if kind == "symlink" else "directory") in out["error"]
+    layout = rw.Layout(env["repo"], "feat")
+    assert not layout.note.exists() and not layout.worktree.exists()
+    assert not (env["root"] / "argv.log").exists()
+    assert external.read_bytes() == b"preserve external bytes\n"
+    output.unlink() if kind == "symlink" else output.rmdir()
+    assert start(env, capsys, worker)[0] == 0
+
+
+@pytest.mark.parametrize("failure", ["path", "read", "note", "launch"])
+def test_start_releases_reserved_note_on_prelaunch_failure(env, capsys, monkeypatch, failure) -> None:
+    execute = rw.execute
+    previous = env["task"] / "last.md"
+    previous.write_bytes(b"previous final\n")
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.EIO, "prelaunch failure")
+
+    def execute_with_failure(*args, **kwargs):
+        if failure == "path":
+            (env["task"] / "worker.log").symlink_to(env["root"] / "outside.log")
+        elif failure == "read":
+            read_bytes = Path.read_bytes
+
+            def failing_read(path):
+                if path == previous:
+                    return fail()
+                return read_bytes(path)
+
+            patch.setattr(Path, "read_bytes", failing_read)
+        else:
+            patch.setattr(rw, "write_note" if failure == "note" else "run_watched", fail)
+        return execute(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        # Use the same context for the injected failures so the retry has a working runner.
+        patch.setattr(rw, "execute", execute_with_failure)
+        code, out = start(env, capsys)
+    assert code == rw.ERROR_EXIT_CODE
+    assert ("escapes" if failure == "path" else "prelaunch failure") in out["error"]
+    layout = rw.Layout(env["repo"], "feat")
+    assert layout.worktree.is_dir() and not layout.note.exists()
+    assert previous.read_bytes() == b"previous final\n"
+    assert not (env["root"] / "argv.log").exists()
+    if failure == "path":
+        (env["task"] / "worker.log").unlink()
+    assert start(env, capsys, "codex", "feat", "--existing-worktree")[0] == 0
+
+
+def test_start_preserves_note_after_worker_started_failure(env, capsys, monkeypatch) -> None:
+    def fail_after_start(command, cwd, stdin, stdout, stderr, timeout, on_start, log_mode):
+        on_start(os.getpid())
+        raise OSError(errno.EIO, "after launch")
+
+    monkeypatch.setattr(rw, "run_watched", fail_after_start)
+    code, out = start(env, capsys)
+    assert code == rw.ERROR_EXIT_CODE and "could not run" in out["error"]
+    note = rw.read_note(rw.Layout(env["repo"], "feat"))
+    assert note is not None and note["status"] == "failed"
+
+
+@pytest.mark.parametrize("corrupt", ["not-json", "{}", '["../outside"]', '[42]'])
+def test_corrupt_allowed_paths_do_not_break_status_or_cleanup(env, capsys, corrupt) -> None:
+    repo = env["repo"]
+    assert start(env, capsys, "codex", "feat", "--allowed-path", "feature.txt")[0] == 0
+    layout = rw.Layout(repo, "feat")
+    note = rw.read_note(layout)
+    note["allowed_paths"] = corrupt
+    rw.write_note(layout, note)
+    write_note(repo, "other", env["task"], allowed_paths='["other/**"]')
+    code, status = call(capsys, "status", "--repo-root", str(repo))
+    assert code == 0 and len(status["delegations"]) == 2
+    entry, other = status["delegations"]
+    assert entry["slug"] == "feat" and entry["state"] == "finished"
+    assert "allowed_paths" not in entry and "out_of_scope_files" not in entry
+    assert other["allowed_paths"] == ["other/**"]
+    code, bundle = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == rw.ERROR_EXIT_CODE and "allowed" in bundle["error"]
+    note["pid"] = str(os.getpid())
+    rw.write_note(layout, note)
+    with pytest.raises(rw.RunnerError):
+        rw.require_no_scope_overlap(rw.Layout(repo, "new"), ["feature.txt"])
+    note["pid"] = ""
+    rw.write_note(layout, note)
+    code, cleaned = call(capsys, "cleanup", "--slug", "feat", "--repo-root", str(repo), "--confirm")
+    assert code == 0 and cleaned["status"] == "cleaned"
+    assert not layout.note.exists() and not layout.worktree.exists()
+
+
+@pytest.mark.parametrize("failed_commands", [("diff",), ("ls-files",), ("diff", "ls-files")])
+def test_status_tolerates_git_inspection_errors_in_one_worktree(env, capsys, monkeypatch, failed_commands) -> None:
+    assert start(env, capsys)[0] == 0
+    assert start(env, capsys, "codex", "other")[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    git = rw.git
+    failures = []
+
+    def failing_git(cwd, *args, **kwargs):
+        if cwd == layout.worktree and any(command in args for command in failed_commands):
+            assert kwargs.get("check") is False
+            failures.append(args)
+            return subprocess.CompletedProcess(args, 128, stdout=b"", stderr=b"inspection failed")
+        return git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(rw, "git", failing_git)
+    code, status = call(capsys, "status", "--repo-root", str(env["repo"]))
+    assert code == 0 and len(failures) == len(failed_commands)
+    assert {entry["slug"]: entry["state"] for entry in status["delegations"]} == {"feat": "finished", "other": "finished"}
+    assert status["delegations"][0]["changed_files"] == ([] if "ls-files" in failed_commands else ["feature.txt"])
+    assert status["delegations"][1]["changed_files"] == ["feature.txt"]
+
+
+def test_resume_preflights_directory_output_before_spending_slot(env, capsys) -> None:
+    assert start(env, capsys, "codex", "feat")[0] == 0
+    layout = rw.Layout(env["repo"], "feat")
+    prior = (env["task"] / "last.md").read_bytes()
+    (env["task"] / "result.json").mkdir()
+    code, out = resume(env, capsys, "feat", "codex")
+    assert code == rw.ERROR_EXIT_CODE and "directory" in out["error"]
+    assert (env["task"] / "last.md").read_bytes() == prior
+    assert rw.read_note(layout)["resumes"] == "0"
+    (env["task"] / "result.json").rmdir()
+    assert resume(env, capsys, "feat", "codex")[0] == 0

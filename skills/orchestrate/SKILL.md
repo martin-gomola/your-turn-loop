@@ -1,7 +1,7 @@
 ---
 name: orchestrate
 metadata:
-  version: "0.6.2"
+  version: "0.6.3"
 description: Takes one goal with several parts, splits it into tasks, assigns a worker and reviewer among the local Codex, Claude Code and Antigravity CLIs and routes images, then runs the Your Turn Loop skills to the end without the user pasting between agents. Use when the user has a multi-task goal to coordinate across agents, names roles such as "worker codex, reviewer claude", or asks the agent to orchestrate. Avoid for a single brief, one read-only review, one delegation of one scoped task, an image alone, or work the current agent should do itself.
 ---
 
@@ -91,6 +91,7 @@ the order below matters, for the reason given.
    directly when the goal, scope and check are already clear. Either way,
    `delegate-code` sets the brief's format and required contents, and you
    carry in the progress notes it keeps from earlier tasks.
+   Pass its file list as repeatable `--allowed-path` entries to `start`, and include the bundle's `manifest.json` in the review handoff for scope and check-file flags.
 3. **Run each task** once what it depends on is in place:
    - code: `delegate-code` with the task's worker. Commit every prerequisite
      task on `HEAD` before you start a dependent worktree, because a
