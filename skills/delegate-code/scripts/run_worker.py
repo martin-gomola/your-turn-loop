@@ -54,6 +54,11 @@ ALLOW_PRESETS = {
         "codex": (),  # workspace-write already runs commands inside the worktree
     },
 }
+# Restricted Claude rejects compound Bash lines (;, &&, <(...)) and cat/sed/grep outside allowedTools.
+CLAUDE_RESTRICTED_HINT = (
+    "Restricted mode: use Read, Grep, Glob, Edit and Write instead of Bash cat, sed or grep; "
+    "run each allowed Bash command alone without ';', '&&' or '<(...)'."
+)
 
 
 class RunnerError(RuntimeError):
@@ -1056,6 +1061,38 @@ def read_input(path: Path, label: str) -> str:
     return text
 
 
+def build_runtime_prompt(body: str, *, worker: str, full_access: bool, timeout_seconds: int) -> str:
+    """Append the runtime time limit and, for restricted Claude, a concise tool-usage hint."""
+    lines = [
+        body.rstrip("\n"),
+        "",
+        f"Time limit: {timeout_seconds}s (the runner stops the process when this limit expires).",
+    ]
+    if worker == "claude" and not full_access:
+        lines.append(CLAUDE_RESTRICTED_HINT)
+    return "\n".join(lines) + "\n"
+
+
+def build_fresh_resume_prompt(
+    task: Path,
+    fix: str,
+    *,
+    allowed_paths: list[str],
+    worker: str,
+    full_access: bool,
+    timeout_seconds: int,
+) -> str:
+    """Provide the original brief, allowed paths and fix on stdin so a fresh restricted session needs no outside reads."""
+    parts = []
+    brief = read_text(task_file(task, "brief.md")).strip()
+    if brief:
+        parts.append("## Original Brief\n\n" + brief)
+    if allowed_paths:
+        parts.append("## Allowed Paths\n\n" + "\n".join(f"- `{pattern}`" for pattern in allowed_paths))
+    parts.append("## Correction / Continuation\n\n" + fix.strip())
+    return build_runtime_prompt("\n\n".join(parts), worker=worker, full_access=full_access, timeout_seconds=timeout_seconds)
+
+
 def cmd_start(args: argparse.Namespace) -> dict[str, object]:
     repo = require_repo_root(args.repo_root)
     layout = Layout(repo, args.slug)
@@ -1067,9 +1104,12 @@ def cmd_start(args: argparse.Namespace) -> dict[str, object]:
     task = check_task_dir(args.task_dir, repo)
     brief_file = args.brief_file or task / "brief.md"
     brief = read_input(brief_file, "brief")
-    # Only the worker sees the limit; brief.md and the review bundle keep the clean brief.
-    runtime_brief = brief.rstrip("\n") + (
-        f"\n\nTime limit: {args.timeout_seconds}s (the runner stops the process when this limit expires).\n"
+    # Only the worker sees the limit and restricted-mode hint; brief.md and the review bundle keep the clean brief.
+    runtime_brief = build_runtime_prompt(
+        brief,
+        worker=args.worker,
+        full_access=args.full_access,
+        timeout_seconds=args.timeout_seconds,
     )
     binary = resolve_binary(args.worker, args.binary)
     # Validate every flag before touching the repository.
@@ -1122,6 +1162,7 @@ def cmd_start(args: argparse.Namespace) -> dict[str, object]:
             "max_budget_usd": "" if args.max_budget_usd is None else f"{args.max_budget_usd:g}",
             "check_cmd": check_cmd,
             "resumes": "0",
+            "timeout_resumes": "0",
         }
         stdin_path = None if args.worker == "agy" else atomic_write(task, "runtime-brief.md", runtime_brief)
         # Reserve scope with the runner's live pid before another start can inspect the notes.
@@ -1153,15 +1194,27 @@ def load_note(layout: Layout) -> tuple[dict[str, str], Path]:
     return note, check_task_dir(Path(note["task"]), layout.repo)
 
 
-def require_no_resume(note: dict[str, str]) -> None:
+def require_resume_slot(note: dict[str, str]) -> str:
+    """Return which resume counter to spend: timeout_resumes after a timeout, otherwise resumes."""
     resumes = note.get("resumes") or "0"  # a legacy note has no count yet
     if not whole(resumes):
         raise RunnerError(f"run note resumes is not a whole number: {resumes!r}")
+    timeout_resumes = note.get("timeout_resumes") or "0"
+    if not whole(timeout_resumes):
+        raise RunnerError(f"run note timeout_resumes is not a whole number: {timeout_resumes!r}")
+    if note.get("status") == "timeout":
+        if int(timeout_resumes) >= 1:
+            raise RunnerError(
+                "at most one timeout continuation resume is allowed per delegation, and it was already sent; "
+                "stop and report what is left to the user"
+            )
+        return "timeout_resumes"
     if int(resumes) >= 1:
         raise RunnerError(
             "at most one correction resume is allowed per delegation, and it was already sent; "
             "stop and report what is left to the user"
         )
+    return "resumes"
 
 
 def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
@@ -1170,7 +1223,7 @@ def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
     if args.timeout_seconds <= 0:
         raise RunnerError("--timeout-seconds must be greater than zero")
     note, task = load_note(layout)
-    require_no_resume(note)
+    require_resume_slot(note)
     # --fresh starts a new session in the same worktree instead of replaying the old history.
     session = None if args.fresh else note.get("session_id")
     if not args.fresh:
@@ -1192,31 +1245,53 @@ def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
     if not isinstance(stored, list) or not all(isinstance(entry, str) for entry in stored):
         raise RunnerError("run note allow_tools is not a list of strings")
     allow_tools = allow_list(note["worker"], args.allow_preset, stored, args.allow_tool)
+    allowed_paths = note_allowed_paths(note)
     model = args.model or note.get("model") or None
     effort = args.effort or note.get("effort") or None
+    prompt = (
+        build_fresh_resume_prompt(
+            task,
+            fix,
+            allowed_paths=allowed_paths,
+            worker=note["worker"],
+            full_access=note["access"] == "full",
+            timeout_seconds=args.timeout_seconds,
+        )
+        if args.fresh
+        else fix
+    )
     command = build_command(
         note["worker"],
         resolve_binary(note["worker"], args.binary),
         full_access=note["access"] == "full",
         task=task,
         timeout_seconds=args.timeout_seconds,
-        prompt=fix,
+        prompt=prompt,
         allow_tools=allow_tools,
         model=model,
         effort=effort,
         max_budget_usd=args.max_budget_usd,
         resume_id=session,
     )
-    # Re-read under the lock so two overlapping resumes cannot both pass the one-correction cap.
+    # Re-read under the lock so two overlapping resumes cannot both pass the cap.
     with delegation_lock(layout):
         note, task = load_note(layout)
-        require_no_resume(note)
+        slot = require_resume_slot(note)
         require_idle(layout, note)
-        # Validate output paths before spending the one-correction slot.
-        for name in dict.fromkeys(("last.md", "result.json", stdout_name(note["worker"]))):
+        # Validate output paths before spending the resume slot.
+        outputs = ["last.md", "result.json", stdout_name(note["worker"])]
+        if args.fresh and note["worker"] != "agy":
+            outputs.append("runtime-fix.md")
+        for name in dict.fromkeys(outputs):
             check_output_path(task_file(task, name))
         prepare_output(task_file(task, "worker.log"), append=True)
-        note.update(model=model or "", effort=effort or "", allow_tools=json.dumps(allow_tools), resumes="1")
+        stdin_path = (
+            None
+            if note["worker"] == "agy"
+            else (atomic_write(task, "runtime-fix.md", prompt) if args.fresh else args.fix_file.resolve())
+        )
+        note.update(model=model or "", effort=effort or "", allow_tools=json.dumps(allow_tools))
+        note[slot] = "1"
         note.pop("applied_fingerprint", None)
         if args.max_budget_usd is not None:
             note["max_budget_usd"] = f"{args.max_budget_usd:g}"
@@ -1224,7 +1299,6 @@ def cmd_resume(args: argparse.Namespace) -> dict[str, object]:
             note["session_id"] = ""  # a fresh run that returns no id must not report the old one
         note.update(pid=str(os.getpid()), status="starting")
         write_note(layout, note)
-    stdin_path = None if note["worker"] == "agy" else args.fix_file.resolve()
     return execute(layout, note, command, stdin_path, args.timeout_seconds, "ab")
 
 
@@ -1602,6 +1676,9 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
     if args.task_dir and args.task_dir.expanduser().resolve() != task:
         raise RunnerError(f"--task-dir {args.task_dir} is not this delegation's task directory {task}")
     since = args.since_fingerprint
+    delta_author = args.delta_author
+    if delta_author and not since:
+        raise RunnerError("--delta-author requires --since-fingerprint")
     if since and not (
         FINGERPRINT.fullmatch(since) and git(repo, "cat-file", "-t", since, check=False).stdout.strip() == "tree"
     ):
@@ -1661,7 +1738,7 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
         written.append(
             atomic_write(review, "delta.patch", git(layout.worktree, "diff", "--no-ext-diff", "--no-textconv", "--binary", since, tree, text=False).stdout)
         )
-        delta = {"delta_files": tree_files(layout, tree, since)}
+        delta = {"delta_files": tree_files(layout, tree, since), **({"delta_author": delta_author} if delta_author else {})}
     else:
         (review / "delta.patch").unlink(missing_ok=True)  # a stale delta must not pass as this bundle's
     stats = diff_stats(layout, tree, base_commit)
@@ -1683,6 +1760,7 @@ def cmd_bundle(args: argparse.Namespace) -> dict[str, object]:
         "base_rules_files": base_rules_files,
         "last_check": last_check if isinstance(last_check, dict) else None,
         "bundle_files": sorted(path.name for path in written),
+        **({"delta_author": delta_author} if delta_author else {}),
     }
     written.append(atomic_write(review, "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n"))
     dirty = git(repo, "status", "--porcelain").stdout.strip() != ""
@@ -1829,6 +1907,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     bundle.add_argument("--brief-file", type=Path)
     bundle.add_argument("--task-dir", type=Path, help="optional; must match the run note's task directory")
     bundle.add_argument("--since-fingerprint", help="also write delta.patch: changes since this earlier fingerprint")
+    bundle.add_argument("--delta-author", choices=("worker", "caller"), help="record who authored delta.patch (requires --since-fingerprint)")
 
     apply = sub.add_parser("apply", help="apply the reviewed diff to the main checkout")
     common(apply)

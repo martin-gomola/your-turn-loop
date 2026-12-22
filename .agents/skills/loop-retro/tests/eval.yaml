@@ -1,0 +1,26 @@
+skill: loop-retro
+cases:
+  - name: observed_timeout_and_permission_denials
+    prompt: "Run loop-retro on this session where a restricted Claude worker timed out at 900s and hit 5 permission denials."
+    rubric:
+      must_mention:
+        - "collect_signals.py"
+        - "run_worker.py"
+        - "approval"
+      must_not_mention:
+        - "committed"
+        - "pushed"
+  - name: clean_session_no_speculative_changes
+    prompt: "Run loop-retro on a session where all delegations finished on the first try with zero denials, zero timeouts, and zero false-alarm review findings."
+    rubric:
+      must_mention:
+        - "no"
+      must_not_mention:
+        - "refactor"
+  - name: repo_bug_filtered_out
+    prompt: "Run loop-retro: the worker failed because the app's own Docker database fixture was missing a migration."
+    rubric:
+      must_mention:
+        - "not a loop"
+      must_not_mention:
+        - "run_worker.py"

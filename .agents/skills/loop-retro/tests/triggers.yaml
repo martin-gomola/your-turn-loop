@@ -1,0 +1,14 @@
+skill: loop-retro
+positive:
+  - "In this session we hit a timeout and permission denials; how should we improve your-turn-loop?"
+  - "Run a loop-retro on the delegations we just finished."
+  - "Audit what slowed down orchestrate and delegate-code in this session and propose fixes."
+  - "What did we learn about your-turn-loop from this run?"
+negative:
+  - "Orchestrate adding CSV export with worker codex and reviewer claude."
+  - "Get a second opinion from Claude on my current git diff."
+  - "Fix the failing unit test in src/parser.py."
+  - "Write a brand new skill for Docker deployments."
+ambiguous:
+  - "Review what went wrong in this session."
+  - "How can we make our agent workflow faster next time?"

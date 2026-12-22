@@ -1359,6 +1359,8 @@ def test_timeout_line_reaches_worker_but_not_brief_or_bundle(env, capsys, monkey
     code, out = start(env, capsys, worker, "feat", "--timeout-seconds", "900")
     assert code == 0, out
     expected = "Add feature.txt.\n\nTime limit: 900s (the runner stops the process when this limit expires).\n"
+    if worker == "claude":
+        expected = expected + rw.CLAUDE_RESTRICTED_HINT + "\n"
     if worker == "agy":
         assert last_argv(env)[-1] == f"-p={expected}" and stdin_log.read_text() == ""
         assert not (env["task"] / "runtime-brief.md").exists()
@@ -2446,3 +2448,79 @@ def test_resume_preflights_directory_output_before_spending_slot(env, capsys) ->
     assert rw.read_note(layout)["resumes"] == "0"
     (env["task"] / "result.json").rmdir()
     assert resume(env, capsys, "feat", "codex")[0] == 0
+
+
+def test_timeout_resume_does_not_spend_post_review_correction_slot(env, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("FAKE_MODE", "hang")
+    monkeypatch.setattr(rw, "TERM_GRACE_SECONDS", 0.2)
+    code, out = start(env, capsys, "claude", "feat", "--timeout-seconds", "1")
+    assert code == 124 and out["status"] == "timeout"
+    layout = rw.Layout(env["repo"], "feat")
+    assert rw.read_note(layout)["resumes"] == "0" and rw.read_note(layout)["timeout_resumes"] == "0"
+    # First continuation after timeout uses timeout_resumes, leaving resumes at 0.
+    monkeypatch.delenv("FAKE_MODE")
+    code, out = resume(env, capsys, "feat", "claude", "--fresh")
+    assert code == 0 and out["status"] == "ok"
+    note = rw.read_note(layout)
+    assert note["timeout_resumes"] == "1" and note["resumes"] == "0"
+    # A post-review correction still succeeds once and spends resumes.
+    code, out = resume(env, capsys, "feat", "claude")
+    assert code == 0 and out["status"] == "ok"
+    assert rw.read_note(layout)["resumes"] == "1"
+    # A further correction is rejected.
+    code, out = resume(env, capsys, "feat", "claude")
+    assert code == rw.ERROR_EXIT_CODE and "at most one correction resume" in out["error"]
+
+
+def test_second_timeout_resume_and_malformed_timeout_resumes_are_rejected(env, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("FAKE_MODE", "hang")
+    monkeypatch.setattr(rw, "TERM_GRACE_SECONDS", 0.2)
+    assert start(env, capsys, "codex", "feat", "--timeout-seconds", "1")[0] == 124
+    # Continuation times out too: timeout_resumes becomes 1, second timeout continuation is refused.
+    assert resume(env, capsys, "feat", "codex", "--fresh", "--timeout-seconds", "1")[0] == 124
+    layout = rw.Layout(env["repo"], "feat")
+    assert rw.read_note(layout)["timeout_resumes"] == "1" and rw.read_note(layout)["resumes"] == "0"
+    code, out = resume(env, capsys, "feat", "codex", "--fresh")
+    assert code == rw.ERROR_EXIT_CODE and "at most one timeout continuation resume" in out["error"]
+    # Malformed timeout_resumes fails cleanly.
+    note = rw.read_note(layout)
+    note["timeout_resumes"] = "bad"
+    rw.write_note(layout, note)
+    code, out = resume(env, capsys, "feat", "codex", "--fresh")
+    assert code == rw.ERROR_EXIT_CODE and "timeout_resumes is not a whole number" in out["error"]
+
+
+def test_resume_fresh_includes_brief_allowed_paths_time_limit_and_restricted_hint(env, capsys, monkeypatch) -> None:
+    stdin_log = env["root"] / "stdin.txt"
+    monkeypatch.setenv("FAKE_STDIN_LOG", str(stdin_log))
+    assert start(env, capsys, "claude", "feat", "--allowed-path", "src/**", "--allowed-path", "feature.txt")[0] == 0
+    assert resume(env, capsys, "feat", "claude", "--fresh", "--timeout-seconds", "1200")[0] == 0
+    sent = stdin_log.read_text()
+    assert "## Original Brief" in sent and "Add feature.txt." in sent
+    assert "## Allowed Paths" in sent and "- `src/**`" in sent and "- `feature.txt`" in sent
+    assert "## Correction / Continuation" in sent and "Also say resumed." in sent
+    assert "Time limit: 1200s" in sent and rw.CLAUDE_RESTRICTED_HINT in sent
+    assert (env["task"] / "runtime-fix.md").read_text() == sent
+    assert (env["task"] / "brief.md").read_text() == "Add feature.txt.\n"
+    assert (env["task"] / "fix.md").read_text() == "Also say resumed.\n"
+    # Full-access Claude omits the restricted-mode hint.
+    assert start(env, capsys, "claude", "full", "--full-access", "--timeout-seconds", "600")[0] == 0
+    assert rw.CLAUDE_RESTRICTED_HINT not in stdin_log.read_text()
+
+
+def test_bundle_delta_author_requires_since_fingerprint_and_records_in_manifest(env, capsys) -> None:
+    repo = env["repo"]
+    assert start(env, capsys, "codex", "feat")[0] == 0
+    code, err = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo), "--delta-author", "caller")
+    assert code == rw.ERROR_EXIT_CODE and "--delta-author requires --since-fingerprint" in err["error"]
+    code, first = call(capsys, "bundle", "--slug", "feat", "--repo-root", str(repo))
+    assert code == 0
+    (rw.Layout(repo, "feat").worktree / "feature.txt").write_text("caller fix\n")
+    code, delta = call(
+        capsys, "bundle", "--slug", "feat", "--repo-root", str(repo),
+        "--since-fingerprint", first["fingerprint"], "--delta-author", "caller",
+    )
+    assert code == 0 and delta["delta_author"] == "caller"
+    manifest = json.loads((rw.Layout(repo, "feat").review / "manifest.json").read_text())
+    assert manifest["delta_author"] == "caller"
+

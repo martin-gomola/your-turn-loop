@@ -1,7 +1,7 @@
 ---
 name: orchestrate
 metadata:
-  version: "0.6.3"
+  version: "0.6.4"
 description: Takes one goal with several parts, splits it into tasks, assigns a worker and reviewer among the local Codex, Claude Code and Antigravity CLIs and routes images, then runs the Your Turn Loop skills to the end without the user pasting between agents. Use when the user has a multi-task goal to coordinate across agents, names roles such as "worker codex, reviewer claude", or asks the agent to orchestrate. Avoid for a single brief, one read-only review, one delegation of one scoped task, an image alone, or work the current agent should do itself.
 ---
 
@@ -91,7 +91,7 @@ the order below matters, for the reason given.
    directly when the goal, scope and check are already clear. Either way,
    `delegate-code` sets the brief's format and required contents, and you
    carry in the progress notes it keeps from earlier tasks.
-   Pass its file list as repeatable `--allowed-path` entries to `start`, and include the bundle's `manifest.json` in the review handoff for scope and check-file flags.
+   Pass its file list as repeatable `--allowed-path` entries to `start`, and include the bundle's `manifest.json` in the review handoff for scope and check-file flags. When parallel tasks share a contract boundary (such as code and docs/skills), mark them as one coupled merge group in `plan.md`, include the sibling scope in each brief and review handoff, and merge them together.
 3. **Run each task** once what it depends on is in place:
    - code: `delegate-code` with the task's worker. Commit every prerequisite
      task on `HEAD` before you start a dependent worktree, because a
@@ -114,10 +114,7 @@ the order below matters, for the reason given.
    refuted findings with evidence; reopen them if the correction touched
    supporting code. If the worker edited rules files, include their pre-worker
    copies exported by `delegate-code`'s `bundle` under
-   `.delegate-code/<slug>.review/base-rules/`. Allow host Bash timeout headroom:
-   run scripts in the background when supported, or if the foreground tool
-   cap is at or below the runner's 600 s default, pass `--timeout-seconds` at
-   least 30 s below that cap.
+   `.delegate-code/<slug>.review/base-rules/`. Allow host Bash timeout headroom: run scripts in the background when supported and keep the runner's 1800 s default for workers; lower `--timeout-seconds` only when a foreground tool cap is at or below the runner's default, to at least 30 s below that cap. When the caller applies a local post-review edit before a delta review, pass `--delta-author caller` to `bundle`.
    If a worker repeats the same
    failure after a correction and you have a reviewer, run one bounded
    read-only diagnostic pass through `second-opinion` on the brief, diff and
